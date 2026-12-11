@@ -426,6 +426,8 @@ pub fn run(config: Config) {
         nav_icon_font: HFONT(null_mut()),
         page_title_font: HFONT(null_mut()),
         label_font: HFONT(null_mut()),
+        mono_font: HFONT(null_mut()),
+        strong_font: HFONT(null_mut()),
         settings_tab: 0,
         theme_scroll: 0,
         capsule_theme_count: 0,
@@ -553,6 +555,10 @@ struct AppState {
     page_title_font: HFONT,
     /// 卡片小标题字体（11px，窗口销毁时释放）
     label_font: HFONT,
+    /// 地址 / 令牌输入框的等宽字体（Consolas 13px，窗口销毁时释放）
+    mono_font: HFONT,
+    /// 强调小字（连接状态 / 测试连接按钮，12px / 600，窗口销毁时释放）
+    strong_font: HFONT,
     /// 设置窗当前标签页（0 连接 / 1 胶囊 / 2 胶囊主题 / 3 小屏 / 4 小屏主题 / 5 关于）
     settings_tab: usize,
     /// 主题页滚动偏移（像素，0 = 顶部）
@@ -3336,11 +3342,17 @@ const IDC_CONN_LBL_TOKEN: usize = 211;
 const IDC_CONN_SEP: usize = 212;
 /// 连接页「界面」分组小标题
 const IDC_CONN_LBL_UI: usize = 214;
+/// 服务器卡片右上角的连接状态（已连接 / 连接中 …）
+const IDC_CONN_STATUS: usize = 215;
+/// 「地址」下方的 (host:port) 小字
+const IDC_CONN_LBL_ADDR_HINT: usize = 216;
 /// 令牌输入框的显示 / 隐藏按钮
 const IDC_TOKEN_EYE: usize = 272;
 /// 编辑框密码字符（windows crate 未导出时自己给值）
 const EM_SETPASSWORDCHAR_MSG: u32 = 0x00CC;
 const EM_GETPASSWORDCHAR_MSG: u32 = 0x00D2;
+/// 编辑框左右内边距（低字左 / 高字右）
+const EM_SETMARGINS_MSG: u32 = 0x00D3;
 /// 胶囊页内的纯标签 / 分隔线
 const IDC_CAP_LBL_OPACITY: usize = 221;
 const IDC_CAP_LBL_ORIENT: usize = 222;
@@ -3446,6 +3458,31 @@ fn set_accent_soft() -> COLORREF {
 fn set_hover_soft() -> COLORREF {
     settings_rgb(0xEF, 0xF2, 0xF5)
 }
+/// 输入框底色 #FCFDFD / 描边 #DDE2E8
+fn set_input_bg() -> COLORREF {
+    settings_rgb(0xFC, 0xFD, 0xFD)
+}
+fn set_input_line() -> COLORREF {
+    settings_rgb(0xDD, 0xE2, 0xE8)
+}
+/// 更浅的说明文字（(host:port) 小字）#939BA5
+fn set_hint_light() -> COLORREF {
+    settings_rgb(0x93, 0x9B, 0xA5)
+}
+/// 连接正常的绿点 #22A559 / 柔光底 #EAF7EE
+fn set_ok() -> COLORREF {
+    settings_rgb(0x22, 0xA5, 0x59)
+}
+fn set_ok_soft() -> COLORREF {
+    settings_rgb(0xEA, 0xF7, 0xEE)
+}
+/// 次按钮描边 #E2E6EB / 测试连接浅主色描边 #D3E6E2
+fn set_btn_line() -> COLORREF {
+    settings_rgb(0xE2, 0xE6, 0xEB)
+}
+fn set_btn_primary_line() -> COLORREF {
+    settings_rgb(0xD3, 0xE6, 0xE2)
+}
 
 /// 每页卡片外框（x, y, w, h）：白底 + 1px 边框 + 12px 圆角。
 fn settings_page_cards(page: usize) -> &'static [(i32, i32, i32, i32)] {
@@ -3462,7 +3499,7 @@ fn settings_page_cards(page: usize) -> &'static [(i32, i32, i32, i32)] {
         3 => &[
             (200, 76, 552, 92),
             (200, 176, 552, 86),
-            (200, 270, 552, 174),
+            (200, 270, 552, 141),
         ],
         // 关于：hero + 2×2
         5 => &[
@@ -3575,9 +3612,11 @@ const STM_SETIMAGE_MSG: u32 = 0x0172;
 const IMAGE_ICON_TYPE: usize = 1;
 
 /// 各标签页包含的控件 ID（切页时按这份清单统一 ShowWindow）
-const PAGE_CONN_IDS: [usize; 15] = [
+const PAGE_CONN_IDS: [usize; 17] = [
     IDC_SEC_CONN,
+    IDC_CONN_STATUS,
     IDC_CONN_LBL_ADDR,
+    IDC_CONN_LBL_ADDR_HINT,
     IDC_ADDR_EDIT,
     IDC_CONN_LBL_TOKEN,
     IDC_TOKEN_EDIT,
@@ -3775,6 +3814,8 @@ fn open_settings(state: &mut AppState, anchor: SettingsAnchor) {
     state.nav_icon_font = create_nav_icon_font();
     state.page_title_font = create_page_title_font();
     state.label_font = create_label_font();
+    state.mono_font = create_mono_font();
+    state.strong_font = create_scaled_font(-12, 600);
 
     // 按客户区尺寸反推窗口外框（客户区尺寸固定，标题栏/边框由系统加上）
     let mut frame = RECT {
@@ -3909,6 +3950,18 @@ fn open_settings(state: &mut AppState, anchor: SettingsAnchor) {
             }
             state.label_font = HFONT(null_mut());
         }
+        if !state.mono_font.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(state.mono_font.0));
+            }
+            state.mono_font = HFONT(null_mut());
+        }
+        if !state.strong_font.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(state.strong_font.0));
+            }
+            state.strong_font = HFONT(null_mut());
+        }
     }
     state.settings_hwnd = hwnd;
     if !hwnd.is_invalid() {
@@ -3980,6 +4033,19 @@ fn create_page_title_font() -> HFONT {
 /// 卡片小标题 11px / 400。
 fn create_label_font() -> HFONT {
     create_scaled_font(-11, 400)
+}
+
+/// 输入框等宽字体：Consolas 13px（地址 / 令牌对齐设计稿的 mono 观感）。
+fn create_mono_font() -> HFONT {
+    unsafe {
+        let mut lf = LOGFONTW::default();
+        lf.lfHeight = -13;
+        lf.lfWeight = 400;
+        lf.lfCharSet = DEFAULT_CHARSET;
+        let face: Vec<u16> = "Consolas".encode_utf16().collect();
+        lf.lfFaceName[..face.len()].copy_from_slice(&face);
+        CreateFontIndirectW(&lf)
+    }
 }
 
 /// 按系统 UI 字体家族创建指定像素高度与字重的字体。
@@ -4275,6 +4341,24 @@ fn settings_update_screen_status(hwnd: HWND, cfg: &crate::config::ScreenConfig) 
     set_dlg_text(hwnd, IDC_SCREEN_STATUS as i32, text);
 }
 
+/// 服务器卡片右上角状态：跟随数据源连接状态刷新。
+fn settings_update_conn_status(hwnd: HWND, shared: &Arc<RwLock<SharedState>>) {
+    let text = match shared.read() {
+        Ok(g) => match &g.conn {
+            ConnStatus::Online => "已连接",
+            ConnStatus::Connecting => "连接中",
+            ConnStatus::Reconnect(_) => "重连中",
+            ConnStatus::AuthFailed => "令牌错误",
+        },
+        Err(_) => "连接中",
+    };
+    // 每秒一次：文字没变就别再触发重绘
+    if get_dlg_text(hwnd, IDC_CONN_STATUS as i32) == text {
+        return;
+    }
+    set_dlg_text(hwnd, IDC_CONN_STATUS as i32, text);
+}
+
 /// 圆角按钮子类化：保存原窗口过程，子类过程里转发消息。
 fn old_wndprocs() -> &'static std::sync::Mutex<std::collections::HashMap<isize, isize>> {
     static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<isize, isize>>> =
@@ -4385,6 +4469,84 @@ fn subclass_round_buttons(hwnd: HWND) {
                 continue;
             }
             let old = SetWindowLongPtrW(ctl, GWLP_WNDPROC, rounded_btn_proc as usize as isize);
+            map.insert(key, old);
+        }
+    }
+}
+
+/// 连接页输入框：去掉系统边框后补 8px 圆角描边（在默认绘制之上补画）。
+unsafe extern "system" fn input_edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let old = old_wndprocs()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(hwnd.0 as isize)).copied())
+        .unwrap_or(0);
+    let prev: WNDPROC = std::mem::transmute::<isize, WNDPROC>(old);
+    let res = CallWindowProcW(prev, hwnd, msg, wparam, lparam);
+    match msg {
+        WM_PAINT => {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+            if w > 4 && h > 4 {
+                let hdc = GetDC(hwnd);
+                if !hdc.is_invalid() {
+                    // 编辑框本体是方角：圆角以外的四角恢复成卡片白底
+                    let outer = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
+                    let inner =
+                        CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, 16, 16);
+                    let outside = CreateRectRgn(0, 0, 0, 0);
+                    if CombineRgn(outside, outer, inner, RGN_DIFF) != RGN_ERROR {
+                        let _ = SelectClipRgn(hdc, outside);
+                        let _ = FillRect(hdc, &rc, cached_brush("set_card", set_card_bg()));
+                        let _ = SelectClipRgn(hdc, HRGN(null_mut()));
+                    }
+                    let pen = CreatePen(PS_SOLID, 1, set_input_line());
+                    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+                    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 16, 16);
+                    let _ = SelectObject(hdc, old_brush);
+                    let _ = SelectObject(hdc, old_pen);
+                    let _ = DeleteObject(HGDIOBJ(pen.0));
+                    let _ = DeleteObject(HGDIOBJ(outer.0));
+                    let _ = DeleteObject(HGDIOBJ(inner.0));
+                    let _ = DeleteObject(HGDIOBJ(outside.0));
+                    let _ = ReleaseDC(hwnd, hdc);
+                }
+            }
+        }
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            let _ = InvalidateRect(hwnd, None, TRUE);
+        }
+        _ => {}
+    }
+    res
+}
+
+/// 给连接页的地址 / 令牌输入框挂上圆角绘制（每个控件只挂一次）。
+fn subclass_inputs(hwnd: HWND) {
+    unsafe {
+        for id in [IDC_ADDR_EDIT, IDC_TOKEN_EDIT] {
+            let Ok(ctl) = GetDlgItem(hwnd, id as i32) else {
+                continue;
+            };
+            if ctl.is_invalid() {
+                continue;
+            }
+            let key = ctl.0 as isize;
+            let mut map = match old_wndprocs().lock() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if map.contains_key(&key) {
+                continue;
+            }
+            let old = SetWindowLongPtrW(ctl, GWLP_WNDPROC, input_edit_proc as usize as isize);
             map.insert(key, old);
         }
     }
@@ -6455,38 +6617,58 @@ fn settings_wndproc_impl(
                 // 底部按钮所在 y（内容区到 594 为止）
                 let btn_y = SETTINGS_CLIENT_H - 16 - 30;
 
-                // ---- 页一：连接 ----
+                // ---- 页一：连接（按设计稿：86px 标签列 + 34px 圆角输入框）----
                 let c0 = 86; // 连接页基准 y
                 mk_child(
                     "STATIC",
                     "服务器",
                     WINDOW_STYLE(0),
                     PAD,
-                    c0,
+                    c0 - 2,
                     200,
                     16,
                     IDC_SEC_CONN,
                 );
+                // 卡片右上角的连接状态：绿点 + 墨青小字，由 1s 定时器刷新
                 mk_child(
                     "STATIC",
-                    "地址（host:port）",
+                    "",
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    630,
+                    c0 - 3,
+                    106,
+                    18,
+                    IDC_CONN_STATUS,
+                );
+                let field_x = PAD + 98;
+                mk_child(
+                    "STATIC",
+                    "地址",
                     WINDOW_STYLE(0),
                     PAD,
-                    c0 + 31,
-                    124,
+                    c0 + 25,
+                    86,
                     18,
                     IDC_CONN_LBL_ADDR,
                 );
-                // 地址框与下方令牌框同宽，右缘对齐（右侧留出显示 / 测试按钮的宽度）
-                let field_w = CW - 132 - 96 - 64 - 16;
                 mk_child(
+                    "STATIC",
+                    "(host:port)",
+                    WINDOW_STYLE(0),
+                    PAD,
+                    c0 + 42,
+                    86,
+                    14,
+                    IDC_CONN_LBL_ADDR_HINT,
+                );
+                let addr_edit = mk_child(
                     "EDIT",
                     &state.config.nas.addr(),
-                    WINDOW_STYLE(WS_BORDER.0 | ES_AUTOHSCROLL as u32),
-                    PAD + 132,
-                    c0 + 24,
-                    field_w,
-                    32,
+                    WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                    field_x,
+                    c0 + 22,
+                    CW - 98,
+                    34,
                     IDC_ADDR_EDIT,
                 );
                 mk_child(
@@ -6494,8 +6676,8 @@ fn settings_wndproc_impl(
                     "配对令牌",
                     WINDOW_STYLE(0),
                     PAD,
-                    c0 + 79,
-                    124,
+                    c0 + 74,
+                    86,
                     18,
                     IDC_CONN_LBL_TOKEN,
                 );
@@ -6504,47 +6686,60 @@ fn settings_wndproc_impl(
                     "BUTTON",
                     "",
                     WINDOW_STYLE(BS_OWNERDRAW as u32),
-                    PAD + 68,
-                    c0 + 80,
+                    PAD + 52,
+                    c0 + 75,
                     16,
                     16,
                     IDC_HINT_ICON_BASE + 4,
                 );
-                // 令牌默认打码（* 号）；「显示 / 测试连接」与输入框同一行
+                // 令牌框右侧留出「显示 / 测试连接」两个小按钮
+                let token_w = CW - 98 - 8 - 52 - 8 - 76;
+                // 令牌默认打码（圆点）；「显示 / 测试连接」与输入框同一行
                 let token_edit = mk_child(
                     "EDIT",
                     &state.config.nas.token,
-                    WINDOW_STYLE(WS_BORDER.0 | ES_AUTOHSCROLL as u32),
-                    PAD + 132,
-                    c0 + 72,
-                    field_w,
-                    32,
+                    WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                    field_x,
+                    c0 + 66,
+                    token_w,
+                    34,
                     IDC_TOKEN_EDIT,
                 );
                 let _ = SendMessageW(
                     token_edit,
                     EM_SETPASSWORDCHAR_MSG,
-                    WPARAM(b'*' as usize),
+                    WPARAM(0x2022),
                     LPARAM(0),
                 );
+                for ctl in [addr_edit, token_edit] {
+                    if !state.mono_font.is_invalid() {
+                        let _ = SendMessageW(
+                            ctl,
+                            WM_SETFONT,
+                            WPARAM(state.mono_font.0 as usize),
+                            LPARAM(1),
+                        );
+                    }
+                    let _ = SendMessageW(ctl, EM_SETMARGINS_MSG, WPARAM(0x000A_000A), LPARAM(0));
+                }
                 mk_child(
                     "BUTTON",
                     "显示",
                     WINDOW_STYLE(BS_OWNERDRAW as u32),
-                    PAD + 132 + field_w + 8,
-                    c0 + 72,
-                    64,
-                    32,
+                    field_x + token_w + 8,
+                    c0 + 66,
+                    52,
+                    34,
                     IDC_TOKEN_EYE,
                 );
                 mk_child(
                     "BUTTON",
                     "测试连接",
                     WINDOW_STYLE(BS_OWNERDRAW as u32),
-                    PAD + 132 + field_w + 8 + 64 + 8,
-                    c0 + 72,
-                    96,
-                    32,
+                    field_x + token_w + 8 + 52 + 8,
+                    c0 + 66,
+                    76,
+                    34,
                     IDC_TEST_BUTTON,
                 );
                 mk_child(
@@ -6552,7 +6747,7 @@ fn settings_wndproc_impl(
                     "",
                     WINDOW_STYLE(0),
                     PAD,
-                    c0 + 112,
+                    c0 + 108,
                     CW,
                     18,
                     IDC_TEST_RESULT,
@@ -6600,8 +6795,8 @@ fn settings_wndproc_impl(
                     "BUTTON",
                     "",
                     WINDOW_STYLE(BS_OWNERDRAW as u32),
-                    PAD + 46,
-                    c0 + 1,
+                    PAD + 40,
+                    c0,
                     16,
                     16,
                     IDC_HINT_ICON_BASE,
@@ -7041,17 +7236,6 @@ fn settings_wndproc_impl(
                     IDC_BRIGHT_VALUE,
                 );
                 subclass_slider(bright_slider, brightness_slider_proc);
-                // 亮度下方写明适配范围：避免用户以为任意 USB 副屏接上就能用
-                mk_child(
-                    "STATIC",
-                    "设备支持：图灵智显 3.5 英寸（320×480，USB CDC）",
-                    WINDOW_STYLE(0),
-                    PAD,
-                    s0 + 272,
-                    528,
-                    18,
-                    IDC_SCREEN_LBL_SUPPORT,
-                );
                 // 小屏接在哪一端：设备插在 NAS 上时客户端无法自行判断（跨机器），
                 // 由用户声明；选 NAS 端后本机让位，避免两端抢同一个串口。
                 mk_child(
@@ -7059,7 +7243,7 @@ fn settings_wndproc_impl(
                     "小屏接在",
                     WINDOW_STYLE(0),
                     PAD,
-                    s0 + 305,
+                    s0 + 272,
                     124,
                     18,
                     IDC_SCREEN_LBL_POS,
@@ -7072,7 +7256,7 @@ fn settings_wndproc_impl(
                         label,
                         WINDOW_STYLE(BS_OWNERDRAW as u32),
                         pos_x,
-                        s0 + 298,
+                        s0 + 265,
                         pos_w[i],
                         32,
                         IDC_SCREEN_POS_BASE + i,
@@ -7089,10 +7273,21 @@ fn settings_wndproc_impl(
                     "选「NAS 端」后本机不再占用屏幕（设备需插在 NAS 上）",
                     WINDOW_STYLE(0),
                     PAD,
-                    s0 + 334,
+                    s0 + 301,
                     528,
                     18,
                     IDC_SCREEN_LBL_POS_HINT,
+                );
+                // 卡片下方写明适配范围：避免用户以为任意 USB 副屏接上就能用
+                mk_child(
+                    "STATIC",
+                    "设备支持：图灵智显 3.5 英寸（320×480，USB CDC）",
+                    WINDOW_STYLE(0),
+                    PAD,
+                    s0 + 339,
+                    528,
+                    18,
+                    IDC_SCREEN_LBL_SUPPORT,
                 );
                 settings_refresh_screen_buttons(hwnd, &state.config.screen);
 
@@ -7411,14 +7606,17 @@ fn settings_wndproc_impl(
                 // 自绘按钮挂鼠标跟踪，补上悬停/按下的交互反馈
                 subclass_round_buttons(hwnd);
                 subclass_hint_icons(hwnd);
+                subclass_inputs(hwnd);
                 // 小屏连接状态：先填一次，再每秒刷新（脚本 2s 一帧心跳）
                 settings_update_screen_status(hwnd, &state.config.screen);
+                settings_update_conn_status(hwnd, &state.shared);
                 let _ = SetTimer(hwnd, IDT_SETTINGS_STATUS, 1000, None);
                 LRESULT(0)
             }
             // 小屏连接状态：定时读脚本心跳刷新，切页时也立刻刷一次
             WM_TIMER if wparam.0 == IDT_SETTINGS_STATUS => {
                 settings_update_screen_status(hwnd, &state.config.screen);
+                settings_update_conn_status(hwnd, &state.shared);
                 refresh_about_update(hwnd);
                 LRESULT(0)
             }
@@ -7531,6 +7729,11 @@ fn settings_wndproc_impl(
                     let _ = SetTextColor(hdc, color);
                     return LRESULT(cached_brush("set_side", set_side_bg()).0 as isize);
                 }
+                if same(IDC_CONN_LBL_ADDR_HINT) {
+                    let _ = SetTextColor(hdc, set_hint_light());
+                    return LRESULT(cached_brush("set_card", set_card_bg()).0 as isize);
+                }
+                let is_text2 = same(IDC_CONN_LBL_ADDR) || same(IDC_CONN_LBL_TOKEN);
                 let is_link = same(IDC_ABOUT_BLOG) || same(IDC_ABOUT_UPDATE);
                 let is_hint = same(IDC_SEC_CONN)
                     || same(IDC_SEC_CARDS)
@@ -7553,11 +7756,20 @@ fn settings_wndproc_impl(
                         set_teal()
                     } else if is_hint {
                         set_hint()
+                    } else if is_text2 {
+                        set_text2()
                     } else {
                         set_text()
                     },
                 );
                 LRESULT(cached_brush("set_card", set_card_bg()).0 as isize)
+            }
+            // 地址 / 令牌输入框：自绘圆角描边，这里只给底色，方角由子类过程补圆
+            WM_CTLCOLOREDIT => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let _ = SetBkColor(hdc, set_input_bg());
+                let _ = SetTextColor(hdc, set_text());
+                LRESULT(cached_brush("set_input", set_input_bg()).0 as isize)
             }
             // 自绘：左侧导航项 + 底部按钮（墨绿主按钮 / 浅灰次按钮）
             WM_DRAWITEM => {
@@ -7585,6 +7797,59 @@ fn settings_wndproc_impl(
                     if let Some(text) = HINT_TEXTS.get(state.settings_hint_on) {
                         draw_tooltip(dis.hdc, rc, text, state.settings_font);
                     }
+                    return LRESULT(1);
+                }
+
+                // ---- 服务器卡片右上角连接状态：圆点 + 小字 ----
+                if id == IDC_CONN_STATUS {
+                    let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
+                    let mut buf = [0u16; 16];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    let text = String::from_utf16_lossy(&buf[..n]);
+                    let (dot_key, dot, txt) = match text.as_str() {
+                        "已连接" => ("set_dot_ok", set_ok(), set_teal()),
+                        "令牌错误" => (
+                            "set_dot_bad",
+                            settings_rgb(0xD9, 0x4A, 0x4A),
+                            settings_rgb(0xC0, 0x39, 0x39),
+                        ),
+                        "重连中" => {
+                            ("set_dot_warn", settings_rgb(0xD9, 0x9A, 0x2B), set_text2())
+                        }
+                        _ => ("set_dot_idle", settings_rgb(0xB6, 0xBD, 0xC7), set_hint()),
+                    };
+                    if !state.strong_font.is_invalid() {
+                        let _ = SelectObject(dis.hdc, HGDIOBJ(state.strong_font.0));
+                    }
+                    let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                    let mut size = SIZE::default();
+                    let _ = GetTextExtentPoint32W(dis.hdc, &buf[..n], &mut size);
+                    let cy = (rc.top + rc.bottom) / 2;
+                    let dot_cx = rc.right - size.cx - 12;
+                    // 已连接：绿点外加一圈浅绿柔光
+                    if text == "已连接" {
+                        let old_brush = SelectObject(
+                            dis.hdc,
+                            HGDIOBJ(cached_brush("set_ok_soft", set_ok_soft()).0),
+                        );
+                        let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
+                        let _ = Ellipse(dis.hdc, dot_cx - 7, cy - 7, dot_cx + 7, cy + 7);
+                        let _ = SelectObject(dis.hdc, old_brush);
+                        let _ = SelectObject(dis.hdc, old_pen);
+                    }
+                    let old_brush = SelectObject(dis.hdc, HGDIOBJ(cached_brush(dot_key, dot).0));
+                    let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
+                    let _ = Ellipse(dis.hdc, dot_cx - 3, cy - 3, dot_cx + 4, cy + 4);
+                    let _ = SelectObject(dis.hdc, old_brush);
+                    let _ = SelectObject(dis.hdc, old_pen);
+                    let _ = SetTextColor(dis.hdc, txt);
+                    let mut trc = rc;
+                    trc.left = dot_cx + 4;
+                    let fmt = DRAW_TEXT_FORMAT(
+                        DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
+                    );
+                    let mut draw_buf = buf[..n].to_vec();
+                    let _ = DrawTextW(dis.hdc, &mut draw_buf, &mut trc, fmt);
                     return LRESULT(1);
                 }
 
@@ -7848,22 +8113,78 @@ fn settings_wndproc_impl(
                     let disabled = (dis._item_state & 0x0004) != 0;
                     let hot = HOT_BTN.load(Ordering::Relaxed) == id;
                     let down = (dis._item_state & 0x0001) != 0;
-                    let (fill_key, fill_rgb) = if disabled {
-                        ("set_btn_dis", settings_rgb(246, 248, 247))
+                    // 连接页的两个小按钮按设计稿：浅灰描边 / 测试连接用浅主色
+                    let mini = id == IDC_TEST_BUTTON || id == IDC_TOKEN_EYE;
+                    let primary = id == IDC_TEST_BUTTON;
+                    let (fill_key, fill_rgb, line) = if disabled {
+                        (
+                            "set_btn_dis",
+                            settings_rgb(246, 248, 247),
+                            if mini { Some(set_btn_line()) } else { None },
+                        )
+                    } else if primary {
+                        if down {
+                            (
+                                "set_btn_pri_down",
+                                settings_rgb(0xCF, 0xE6, 0xE1),
+                                Some(set_btn_primary_line()),
+                            )
+                        } else if hot {
+                            (
+                                "set_btn_pri_hot",
+                                settings_rgb(0xDC, 0xED, 0xEA),
+                                Some(set_btn_primary_line()),
+                            )
+                        } else {
+                            (
+                                "set_accent_soft",
+                                set_accent_soft(),
+                                Some(set_btn_primary_line()),
+                            )
+                        }
                     } else {
-                        settings_btn_fill(false, hot, down)
+                        let (k, c) = settings_btn_fill(false, hot, down);
+                        (k, c, if mini { Some(set_btn_line()) } else { None })
                     };
                     let old_brush =
                         SelectObject(dis.hdc, HGDIOBJ(cached_brush(fill_key, fill_rgb).0));
-                    let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
-                    let _ = RoundRect(dis.hdc, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
+                    let (old_pen, pen) = match line {
+                        Some(color) => {
+                            let pen = CreatePen(PS_SOLID, 1, color);
+                            (SelectObject(dis.hdc, HGDIOBJ(pen.0)), Some(pen))
+                        }
+                        None => (SelectObject(dis.hdc, GetStockObject(NULL_PEN)), None),
+                    };
+                    let radius = if mini { 16 } else { 12 };
+                    let _ = RoundRect(
+                        dis.hdc, rc.left, rc.top, rc.right, rc.bottom, radius, radius,
+                    );
                     let _ = SelectObject(dis.hdc, old_brush);
                     let _ = SelectObject(dis.hdc, old_pen);
-                    if !state.settings_font.is_invalid() {
-                        let _ = SelectObject(dis.hdc, HGDIOBJ(state.settings_font.0));
+                    if let Some(pen) = pen {
+                        let _ = DeleteObject(HGDIOBJ(pen.0));
+                    }
+                    let font = if primary {
+                        state.strong_font
+                    } else {
+                        state.settings_font
+                    };
+                    if !font.is_invalid() {
+                        let _ = SelectObject(dis.hdc, HGDIOBJ(font.0));
                     }
                     let _ = SetBkMode(dis.hdc, TRANSPARENT);
-                    let _ = SetTextColor(dis.hdc, if disabled { set_hint() } else { set_text() });
+                    let _ = SetTextColor(
+                        dis.hdc,
+                        if disabled {
+                            set_hint()
+                        } else if primary {
+                            set_teal()
+                        } else if mini {
+                            set_text2()
+                        } else {
+                            set_text()
+                        },
+                    );
                     // 文字直接用控件自己的标题，开关状态变化时不用再同步
                     let mut buf = [0u16; 32];
                     let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
@@ -8320,6 +8641,14 @@ fn settings_wndproc_impl(
                 if !state.label_font.is_invalid() {
                     let _ = DeleteObject(HGDIOBJ(state.label_font.0));
                     state.label_font = HFONT(null_mut());
+                }
+                if !state.mono_font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(state.mono_font.0));
+                    state.mono_font = HFONT(null_mut());
+                }
+                if !state.strong_font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(state.strong_font.0));
+                    state.strong_font = HFONT(null_mut());
                 }
                 LRESULT(0)
             }
