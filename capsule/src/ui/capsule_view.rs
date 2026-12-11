@@ -260,6 +260,8 @@ pub struct CapsuleView {
     /// 顶栏圆角条缓存（320×52）：宽度动画期间整层 blit，
     /// 超出可视宽的部分不会被上屏，省掉每帧抗锯齿 fill_path
     bar: Option<Pixmap>,
+    /// 顶栏缓存构建时的调色板版本；主题切换后版本不符即重建
+    bar_gen: u64,
     /// 已派发请求的键 (seq, conn, ph, header_bottom, cards, dark, big, w)：动画帧键不变，避免重复派发
     sent_key: Option<(u64, ConnStatus, u32, bool, CardVis, bool, bool, u32)>,
     /// 收起态已推进心电图历史的数据版本（与构建线程 last_seq 各自去重）
@@ -454,6 +456,7 @@ impl CapsuleView {
             panel_rx,
             current: None,
             bar: None,
+            bar_gen: u64::MAX,
             sent_key: None,
             last_adv_seq: 0,
             gear: crate::icons::gear(GEAR_SIZE as u32, FG_DIM),

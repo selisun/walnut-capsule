@@ -8,6 +8,7 @@
 //! 原样保留。
 
 use crate::theme::{Rgba as ThemeRgba, ThemeColors};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 /// RGBA 字节颜色（渲染层统一使用的元组类型）。
@@ -108,10 +109,19 @@ fn tup(c: ThemeRgba) -> Rgba {
 }
 
 static ACTIVE: RwLock<Palette> = RwLock::new(Palette::LIGHT);
+/// 调色板版本号：每次 `set` 递增。渲染侧若有按主题着色的缓存位图
+/// （如面板顶栏圆角条），据此判断是否需要重建。
+static GEN: AtomicU64 = AtomicU64::new(0);
 
 /// 切换到指定主题配色。
 pub fn set(colors: &ThemeColors) {
     *ACTIVE.write().unwrap_or_else(|e| e.into_inner()) = Palette::from_colors(colors);
+    GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 当前调色板版本号（每次 `set` 加一）。
+pub fn generation() -> u64 {
+    GEN.load(Ordering::Relaxed)
 }
 
 /// 当前主题配色。

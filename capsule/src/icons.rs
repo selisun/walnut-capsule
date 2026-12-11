@@ -21,6 +21,12 @@ const DISK: &str = r#"<line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 
 const NET: &str =
     r#"<path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/>"#;
 
+/// Lucide「external-link」：关于页官网按钮。
+const EXTERNAL_LINK: &str = r#"<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>"#;
+
+/// Lucide「copy」：关于页群号复制按钮。
+const COPY: &str = r#"<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>"#;
+
 /// 收起态药丸胶囊用的四个图标（按统一颜色一次性渲染）。
 pub struct Icons {
     pub cpu: Option<Pixmap>,
@@ -45,13 +51,23 @@ pub fn gear(size: u32, color: (u8, u8, u8, u8)) -> Option<Pixmap> {
     render(with_color(SETTINGS, color), size)
 }
 
+/// 关于页「打开链接」图标。
+pub fn external_link(size: u32, color: (u8, u8, u8, u8)) -> Option<Pixmap> {
+    icon(EXTERNAL_LINK, size, color)
+}
+
+/// 关于页「复制群号」图标。
+pub fn copy(size: u32, color: (u8, u8, u8, u8)) -> Option<Pixmap> {
+    icon(COPY, size, color)
+}
+
 fn icon(paths: &str, size: u32, color: (u8, u8, u8, u8)) -> Option<Pixmap> {
     render(with_color(&TPL.replace("{P}", paths), color), size)
 }
 
 /// 把 `{C}` 占位替换成 `#RRGGBB`。
 fn with_color(svg: &str, color: (u8, u8, u8, u8)) -> String {
-    let hex = format!("#{:.2X}{:.2X}{:.2X}", color.0, color.1, color.2);
+    let hex = format!("#{:02X}{:02X}{:02X}", color.0, color.1, color.2);
     svg.replace("{C}", &hex)
 }
 

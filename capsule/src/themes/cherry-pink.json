@@ -1,0 +1,22 @@
+{
+  "id": "cherry-pink",
+  "name": "樱粉",
+  "base": "light",
+  "colors": {
+    "surface": "#FDF1F4F2",
+    "bigSurface": "#FDF1F4",
+    "card": "#FFFDFEFA",
+    "cardSub": "#FAE7ED",
+    "line": "#F0D6DF",
+    "track": "#F4DEE6",
+    "textPrimary": "#33232A",
+    "textSecondary": "#7D6871",
+    "accent": "#D8567E",
+    "read": "#1F63D6",
+    "write": "#2E8B57",
+    "rx": "#8B4FD8",
+    "tx": "#D97723",
+    "warn": "#C46A1B",
+    "danger": "#C0392B"
+  }
+}

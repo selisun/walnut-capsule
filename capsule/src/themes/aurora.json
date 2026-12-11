@@ -1,0 +1,22 @@
+{
+  "id": "aurora",
+  "name": "极光",
+  "base": "light",
+  "colors": {
+    "surface": "#121933F2",
+    "bigSurface": "#1B2340",
+    "card": "#121933FA",
+    "cardSub": "#1F2947",
+    "line": "#2E3A5C",
+    "track": "#2A3557",
+    "textPrimary": "#E6ECFF",
+    "textSecondary": "#9AA8CC",
+    "accent": "#59E0C8",
+    "read": "#22D3EE",
+    "write": "#4ADE80",
+    "rx": "#A78BFA",
+    "tx": "#F472B6",
+    "warn": "#FBBF24",
+    "danger": "#FF6B6B"
+  }
+}

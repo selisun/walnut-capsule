@@ -16,7 +16,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::raw::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -60,6 +60,9 @@ const WM_SETTINGS_OPACITY_DONE: u32 = 0x0400 + 4;
 /// 小屏亮度滑条拖动 / 松手
 const WM_SETTINGS_BRIGHTNESS: u32 = 0x0400 + 5;
 const WM_SETTINGS_BRIGHTNESS_DONE: u32 = 0x0400 + 6;
+/// 自绘滚动条拖动：把新的滚动偏移发给父窗口（胶囊主题 / 小屏主题各一）
+const WM_SETTINGS_CAPTHEME_SCROLL: u32 = 0x0400 + 7;
+const WM_SETTINGS_THEME_SCROLL: u32 = 0x0400 + 8;
 
 fn pcwstr(s: &str) -> PCWSTR {
     let v: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
@@ -432,8 +435,9 @@ pub fn run(config: Config) {
         theme_scroll: 0,
         capsule_theme_count: 0,
         capsule_theme_scroll: 0,
-        settings_items_collapsed: false,
         settings_hint_on: usize::MAX,
+        about_copied_until: None,
+        conn_test_status: None,
         last_seq: 0,
         pin_anchor: None,
         pin_hidden: false,
@@ -567,10 +571,12 @@ struct AppState {
     capsule_theme_count: usize,
     /// 胶囊主题页滚动偏移（像素，0 = 顶部）
     capsule_theme_scroll: i32,
-    /// 小屏页「显示项目」是否已收起
-    settings_items_collapsed: bool,
     /// 当前显示的说明气泡下标（HINT_COUNT = 未显示）
     settings_hint_on: usize,
+    /// 关于页「已复制」气泡的截止时刻（None = 不显示）
+    about_copied_until: Option<Instant>,
+    /// 最近一次「测试连接」结果（覆盖服务器卡片状态；None = 跟随实时连接）
+    conn_test_status: Option<&'static str>,
     last_seq: u64,
     /// 固定在任务栏时的锚点：(收起态左上角 x, 顶边 y, 是否向上展开)
     pin_anchor: Option<(i32, i32, bool)>,
@@ -1432,6 +1438,18 @@ fn refresh_about_update(hwnd: HWND) {
     let text_w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let _ = SetWindowTextW(ctl, PCWSTR(text_w.as_ptr()));
+        let _ = InvalidateRect(ctl, None, TRUE);
+    }
+}
+
+/// 关于页「复制群号」：把群号写进隐藏 EDIT，再用 WM_COPY 交给剪贴板。
+fn copy_about_qq(hwnd: HWND) {
+    unsafe {
+        let Ok(edit) = GetDlgItem(hwnd, IDC_ABOUT_CLIP_EDIT as i32) else {
+            return;
+        };
+        let _ = SendMessageW(edit, EM_SETSEL_MSG, WPARAM(0), LPARAM(-1));
+        let _ = SendMessageW(edit, WM_COPY_MSG, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -3336,10 +3354,9 @@ const SCREEN_REFRESH_LABELS: [&str; 4] = ["1 秒", "2 秒", "3 秒", "5 秒"];
 /// 顶部标签页按钮（连接 / 胶囊 / 胶囊主题 / 小屏 / 小屏主题 / 关于，一次只显示一页）
 const IDC_TAB_BASE: usize = 200;
 const TAB_LABELS: [&str; 6] = ["连接", "胶囊", "胶囊主题", "小屏", "小屏主题", "关于"];
-/// 连接页内的纯标签 / 分隔线：给了唯一 ID 才能在切页时按 ID 显隐
+/// 连接页内的纯标签：给了唯一 ID 才能在切页时按 ID 显隐
 const IDC_CONN_LBL_ADDR: usize = 210;
 const IDC_CONN_LBL_TOKEN: usize = 211;
-const IDC_CONN_SEP: usize = 212;
 /// 连接页「界面」分组小标题
 const IDC_CONN_LBL_UI: usize = 214;
 /// 服务器卡片右上角的连接状态（已连接 / 连接中 …）
@@ -3351,6 +3368,8 @@ const IDC_TOKEN_EYE: usize = 272;
 /// 编辑框密码字符（windows crate 未导出时自己给值）
 const EM_SETPASSWORDCHAR_MSG: u32 = 0x00CC;
 const EM_GETPASSWORDCHAR_MSG: u32 = 0x00D2;
+const EM_SETSEL_MSG: u32 = 0x00B1;
+const WM_COPY_MSG: u32 = 0x0301;
 /// 编辑框左右内边距（低字左 / 高字右）
 const EM_SETMARGINS_MSG: u32 = 0x00D3;
 /// 胶囊页内的纯标签 / 分隔线
@@ -3362,11 +3381,15 @@ const IDC_CARDS_HINT_RIGHT: usize = 224;
 /// 外观卡里两行之间的细分隔线（比卡片边框更淡）
 const IDC_CAP_ROWSEP1: usize = 226;
 const IDC_CAP_ROWSEP2: usize = 227;
-/// 小屏页内的纯标签 / 分隔线
+/// 小屏页内的纯标签
 const IDC_SCREEN_LBL_DIR: usize = 240;
-const IDC_SCREEN_SEP: usize = 241;
-/// 小屏页「刷新频率」上方的分隔线（与「显示项目」那条区分开）
-const IDC_SCREEN_SEP2: usize = 248;
+/// 「当前小屏」标签与「· 自动识别型号 / 分辨率」浅灰提示
+const IDC_SCREEN_LBL_CURRENT: usize = 295;
+const IDC_SCREEN_LBL_MODEL: usize = 293;
+/// 「显示项目」右侧的点击提示
+const IDC_SCREEN_ITEMS_HINT: usize = 292;
+/// 卡三「支持的小屏」小标题
+const IDC_SCREEN_LBL_SUPPORT_HEAD: usize = 294;
 const IDC_SCREEN_LBL_ITEMS: usize = 242;
 /// 小屏连接状态（读 screen.ps1 的心跳文件）：标题 / 状态文本
 const IDC_SCREEN_LBL_STATUS: usize = 246;
@@ -3383,18 +3406,30 @@ const IDC_ABOUT_LOGO: usize = 280;
 const IDC_ABOUT_NAME: usize = 281;
 const IDC_ABOUT_VERSION: usize = 282;
 const IDC_ABOUT_HINT: usize = 284;
-/// 关于页的博客地址（可点击打开浏览器）
+/// 关于页 hero 里的竖分隔线 / 作者文字
+const IDC_ABOUT_META_SEP: usize = 288;
+/// 作者与官网链接之间的竖分隔线
+const IDC_ABOUT_BLOG_SEP: usize = 0x9301;
+const IDC_ABOUT_AUTHOR: usize = 289;
+/// 关于页：隐藏的 EDIT，仅用于「复制群号」走 WM_COPY
+/// 取高位区，避开 200–322 与含重号的历史 ID
+const IDC_ABOUT_CLIP_EDIT: usize = 0x9300;
+/// 关于页的官方网站卡片地址（可点击打开浏览器）
 const IDC_ABOUT_BLOG: usize = 285;
+/// 关于页 hero 行作者之后的博客链接（与卡片 ID 必须独立）
+const IDC_ABOUT_SITE_LINK: usize = 0x9302;
 /// 关于页问题反馈 QQ 群
 const IDC_ABOUT_QQ: usize = 286;
 /// 关于页：更新状态（可点击：有新版本时打开下载页，失败时重试）
 const IDC_ABOUT_UPDATE: usize = 287;
-/// 关于页 2×2 卡片的小标题
+/// 关于页信息卡片的小标题
 const IDC_ABOUT_LBL_UPDATE: usize = 314;
 const IDC_ABOUT_LBL_POSITION: usize = 315;
 const IDC_ABOUT_LBL_BLOG: usize = 316;
 const IDC_ABOUT_LBL_QQ: usize = 317;
-/// 关于页博客地址
+/// 关于页官方网站（信息卡片）
+const ABOUT_WEBSITE_URL: &str = "https://hetao.mzl.cc/";
+/// 关于页博客（hero 行作者之后）
 const ABOUT_BLOG_URL: &str = "https://blog.mzl.cc/";
 /// 版本检查周期：6 小时（启动时另有一次立即检查）
 const UPDATE_INTERVAL_MS: u32 = 6 * 60 * 60 * 1000;
@@ -3409,6 +3444,13 @@ const IDC_SCREEN_BTN_OFF: usize = 267;
 const IDC_SCREEN_BTN_RE: usize = 268;
 /// 设置窗内刷新小屏状态用的定时器
 const IDT_SETTINGS_STATUS: usize = 0x4A14;
+/// 关于页「已复制」气泡的消失定时器
+const IDT_ABOUT_COPIED: usize = 0x4A15;
+/// 「已复制」气泡停留时长
+const ABOUT_COPIED_MS: u32 = 1600;
+/// 「测试连接」后台线程完成后通知设置窗（wparam 1=成功 0=失败）
+/// 设置窗自定义消息已占用 0x0400+1..+8，这里顺延到 +9
+const WM_SETTINGS_TEST_DONE: u32 = 0x0400 + 9;
 /// 小屏显示项目开关（独立于胶囊面板的卡片开关，写在 config.screen 里）
 const IDC_SCREEN_ITEM_BASE: usize = 250;
 const SCREEN_ITEM_COUNT: usize = 5;
@@ -3499,19 +3541,19 @@ fn settings_page_cards(page: usize) -> &'static [(i32, i32, i32, i32)] {
             (200, 251, 552, 162),
             (200, 423, 552, 88),
         ],
-        // 小屏：连接状态 / 方向与显示项目 / 刷新亮度等
+        // 小屏：连接状态 / 方向与显示项目 / 刷新亮度与接口
         3 => &[
             (200, 76, 552, 92),
-            (200, 176, 552, 86),
-            (200, 270, 552, 141),
+            (200, 176, 552, 156),
+            (200, 342, 552, 138),
         ],
         // 关于：hero + 2×2
         5 => &[
             (200, 72, 552, 116),
-            (200, 200, 268, 88),
-            (484, 200, 268, 88),
-            (200, 300, 268, 88),
-            (484, 300, 268, 88),
+            (200, 200, 270, 78),
+            (482, 200, 270, 78),
+            (200, 290, 270, 78),
+            (482, 290, 270, 78),
         ],
         _ => &[],
     }
@@ -3524,18 +3566,29 @@ fn settings_draw_cards(hdc: HDC, page: usize) {
         return;
     }
     unsafe {
-        let pen = cached_pen("set_card_line", set_line());
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        for &(x, y, w, h) in cards {
+        for (i, &(x, y, w, h)) in cards.iter().enumerate() {
+            // 关于页 hero：浅青底 + 主色描边，其余卡片保持白底细边
+            if page == 5 && i == 0 {
+                let brush = cached_brush("set_about_hero", settings_rgb(0xF1, 0xF8, 0xF6));
+                let pen = cached_pen("set_about_hero_line", set_btn_primary_line());
+                let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+                let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                let _ = RoundRect(hdc, x, y, x + w, y + h, 28, 28);
+                let _ = SelectObject(hdc, old_brush);
+                let _ = SelectObject(hdc, old_pen);
+                continue;
+            }
+            let pen = cached_pen("set_card_line", set_line());
+            let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
             let _ = RoundRect(hdc, x, y, x + w, y + h, 24, 24);
+            let _ = SelectObject(hdc, old_brush);
+            let _ = SelectObject(hdc, old_pen);
         }
-        let _ = SelectObject(hdc, old_brush);
-        let _ = SelectObject(hdc, old_pen);
     }
 }
 
-/// 侧栏品牌分隔线 + 底部页脚分隔线（随背景一起擦除重画）。
+/// 侧栏品牌分隔线（随背景一起擦除重画）。
 fn settings_draw_chrome(hdc: HDC) {
     unsafe {
         let divider = RECT {
@@ -3549,13 +3602,6 @@ fn settings_draw_chrome(hdc: HDC) {
             &divider,
             cached_brush("set_line_soft", set_line_soft()),
         );
-        let footer = RECT {
-            left: 200,
-            top: SETTINGS_CLIENT_H - 46,
-            right: SETTINGS_CLIENT_W - 8,
-            bottom: SETTINGS_CLIENT_H - 45,
-        };
-        let _ = FillRect(hdc, &footer, cached_brush("set_line_soft", set_line_soft()));
     }
 }
 
@@ -3569,24 +3615,21 @@ const IDC_SIDEBAR_VERSION: usize = 296;
 const IDC_PAGE_TITLE: usize = 290;
 /// 页头右上角「恢复默认」
 const IDC_PAGE_RESET: usize = 291;
-/// 小屏页「显示项目」的收起 / 展开按钮
-const IDC_ITEMS_TOGGLE: usize = 292;
 /// 页头下方的 1px 分隔线
 const IDC_HEAD_SEP: usize = 297;
-/// 说明提示：4 个ⓘ图标 + 1 个气泡（悬停显示）
+/// 说明提示：6 个ⓘ图标 + 1 个气泡（悬停显示）
 const IDC_HINT_ICON_BASE: usize = 298;
-const HINT_COUNT: usize = 5;
-const IDC_TOOLTIP: usize = 303;
+const HINT_COUNT: usize = 6;
+const IDC_TOOLTIP: usize = 313;
 /// 小屏主题页左上角的小标题
 const IDC_SCREEN_LBL_COLOR: usize = 304;
 /// 小屏页「亮度」标题
 const IDC_SCREEN_LBL_BRIGHT: usize = 305;
 /// 小屏页「亮度」下方的设备支持说明
 const IDC_SCREEN_LBL_SUPPORT: usize = 308;
-/// 小屏页「小屏接在」标题 / 电脑端·NAS 端两个选项 / 说明文字
+/// 小屏页「小屏接在」标题 / 电脑端·NAS 端两个选项
 const IDC_SCREEN_LBL_POS: usize = 309;
 const IDC_SCREEN_POS_BASE: usize = 310;
-const IDC_SCREEN_LBL_POS_HINT: usize = 312;
 /// 主题页可滚动容器（子窗口，负责裁剪卡片）
 const IDC_THEME_VIEW: usize = 306;
 /// 主题页垂直滚动条
@@ -3598,6 +3641,7 @@ const HINT_TEXTS: [&str; HINT_COUNT] = [
     "与胶囊面板的卡片开关相互独立。\n注意：PulseCore 深色 / 白色、月轮、云阶是固定版式，增减项目不会生效；白色双显 / 黑色双显不显示硬盘读写。\n显示项目至少保留 3 项。",
     "选好后点“确定”保存，小屏下一帧生效。白色双显 / 黑色双显会同时显示 NAS 与电脑本机的信息",
     "配对令牌在 NAS 管理页可以查看和复制，粘贴到这里后点「测试连接」验证",
+    "选「NAS 端」后本机不再占用屏幕（设备需插在 NAS 上）",
 ];
 /// 胶囊页新增的两个分组小标题
 const IDC_CAP_LBL_LOOK: usize = 112;
@@ -3614,7 +3658,7 @@ const STM_SETIMAGE_MSG: u32 = 0x0172;
 const IMAGE_ICON_TYPE: usize = 1;
 
 /// 各标签页包含的控件 ID（切页时按这份清单统一 ShowWindow）
-const PAGE_CONN_IDS: [usize; 17] = [
+const PAGE_CONN_IDS: [usize; 16] = [
     IDC_SEC_CONN,
     IDC_CONN_STATUS,
     IDC_CONN_LBL_ADDR,
@@ -3628,7 +3672,6 @@ const PAGE_CONN_IDS: [usize; 17] = [
     IDC_SCREEN_MODE_BASE,
     IDC_SCREEN_MODE_BASE + 1,
     IDC_SCREEN_MODE_BASE + 2,
-    IDC_CONN_SEP,
     IDC_CONN_LBL_UI,
     IDC_HINT_ICON_BASE,
     IDC_HINT_ICON_BASE + 4,
@@ -3661,22 +3704,22 @@ const PAGE_CAP_IDS: [usize; 26] = [
     IDC_CAP_LBL_LOOK,
     IDC_CAP_LBL_BEHAVIOR,
 ];
-const PAGE_SCREEN_IDS: [usize; 30] = [
+const PAGE_SCREEN_IDS: [usize; 31] = [
     IDC_SCREEN_BTN_ON,
     IDC_SCREEN_BTN_OFF,
     IDC_SCREEN_LBL_STATUS,
     IDC_SCREEN_STATUS,
     IDC_SCREEN_BTN_RE,
+    IDC_SCREEN_LBL_CURRENT,
+    IDC_SCREEN_LBL_MODEL,
     IDC_SCREEN_LBL_DIR,
     IDC_SCREEN_BASE,
     IDC_SCREEN_BASE + 1,
     IDC_SCREEN_BASE + 2,
     IDC_SCREEN_BASE + 3,
-    IDC_SCREEN_SEP,
-    IDC_SCREEN_SEP2,
     IDC_SCREEN_LBL_ITEMS,
+    IDC_SCREEN_ITEMS_HINT,
     IDC_HINT_ICON_BASE + 2,
-    IDC_ITEMS_TOGGLE,
     IDC_SCREEN_ITEM_BASE,
     IDC_SCREEN_ITEM_BASE + 1,
     IDC_SCREEN_ITEM_BASE + 2,
@@ -3687,11 +3730,12 @@ const PAGE_SCREEN_IDS: [usize; 30] = [
     IDC_SCREEN_LBL_BRIGHT,
     IDC_BRIGHT_SLIDER,
     IDC_BRIGHT_VALUE,
+    IDC_SCREEN_LBL_SUPPORT_HEAD,
     IDC_SCREEN_LBL_SUPPORT,
     IDC_SCREEN_LBL_POS,
     IDC_SCREEN_POS_BASE,
     IDC_SCREEN_POS_BASE + 1,
-    IDC_SCREEN_LBL_POS_HINT,
+    IDC_HINT_ICON_BASE + 5,
 ];
 /// 胶囊主题页：小标题 + 滚动容器 + 滚动条（卡片挂在容器里，随容器显隐）
 const PAGE_CAPTHEME_IDS: [usize; 3] = [IDC_CAPTHEME_LBL, IDC_CAPTHEME_VIEW, IDC_CAPTHEME_SCROLL];
@@ -3708,10 +3752,14 @@ const PAGE_THEME_IDS: [usize; 10] = [
     IDC_SCREEN_THEME_CARD_BASE + 5,
     IDC_HINT_ICON_BASE + 3,
 ];
-const PAGE_ABOUT_IDS: [usize; 11] = [
+const PAGE_ABOUT_IDS: [usize; 15] = [
     IDC_ABOUT_LOGO,
     IDC_ABOUT_NAME,
     IDC_ABOUT_VERSION,
+    IDC_ABOUT_META_SEP,
+    IDC_ABOUT_BLOG_SEP,
+    IDC_ABOUT_AUTHOR,
+    IDC_ABOUT_SITE_LINK,
     IDC_ABOUT_UPDATE,
     IDC_ABOUT_HINT,
     IDC_ABOUT_BLOG,
@@ -3723,6 +3771,8 @@ const PAGE_ABOUT_IDS: [usize; 11] = [
 ];
 /// 按钮通知码 BN_CLICKED = 0（不依赖 crate 常量类型）
 const BN_CLICKED_CODE: u32 = 0;
+/// 输入框内容变化通知码 EN_CHANGE = 0x0300（同上）
+const EN_CHANGE_CODE: u32 = 0x0300;
 /// 静态控件的自绘样式（SS_OWNERDRAW）：用来画 1px 分隔线
 const SS_OWNERDRAW_STYLE: u32 = 0x000D;
 /// 静态文本右对齐（SS_RIGHT）
@@ -4346,16 +4396,20 @@ fn settings_update_screen_status(hwnd: HWND, cfg: &crate::config::ScreenConfig) 
     set_dlg_text(hwnd, IDC_SCREEN_STATUS as i32, text);
 }
 
-/// 服务器卡片右上角状态：跟随数据源连接状态刷新。
-fn settings_update_conn_status(hwnd: HWND, shared: &Arc<RwLock<SharedState>>) {
-    let text = match shared.read() {
-        Ok(g) => match &g.conn {
-            ConnStatus::Online => "已连接",
-            ConnStatus::Connecting => "连接中",
-            ConnStatus::Reconnect(_) => "重连中",
-            ConnStatus::AuthFailed => "令牌错误",
-        },
-        Err(_) => "连接中",
+/// 服务器卡片右上角状态：默认跟随数据源连接状态；刚测过连接时显示测试结果。
+fn settings_update_conn_status(hwnd: HWND, state: &AppState) {
+    let text = if let Some(t) = state.conn_test_status {
+        t
+    } else {
+        match state.shared.read() {
+            Ok(g) => match &g.conn {
+                ConnStatus::Online => "已连接",
+                ConnStatus::Connecting => "连接中",
+                ConnStatus::Reconnect(_) => "重连中",
+                ConnStatus::AuthFailed => "令牌错误",
+            },
+            Err(_) => "连接中",
+        }
     };
     // 每秒一次：文字没变就别再触发重绘
     if get_dlg_text(hwnd, IDC_CONN_STATUS as i32) == text {
@@ -4374,8 +4428,8 @@ fn old_wndprocs() -> &'static std::sync::Mutex<std::collections::HashMap<isize, 
 /// 当前鼠标悬停的按钮 ID（0 = 没有），同一时刻只会有一个。
 static HOT_BTN: AtomicUsize = AtomicUsize::new(0);
 
-/// 所有圆角自绘按钮：确定 / 取消 / 测试连接 / 令牌显隐 / 小屏开关·重连 / 恢复默认 / 收起箭头
-const ROUND_BTN_IDS: [usize; 9] = [
+/// 所有圆角自绘按钮：确定 / 取消 / 测试连接 / 令牌显隐 / 小屏开关·重连 / 恢复默认
+const ROUND_BTN_IDS: [usize; 8] = [
     1,
     2,
     IDC_TEST_BUTTON,
@@ -4384,7 +4438,6 @@ const ROUND_BTN_IDS: [usize; 9] = [
     IDC_SCREEN_BTN_OFF,
     IDC_SCREEN_BTN_RE,
     IDC_PAGE_RESET,
-    IDC_ITEMS_TOGGLE,
 ];
 
 /// 自绘按钮没有系统悬停反馈，这里自己跟一下鼠标进出：
@@ -4479,7 +4532,9 @@ fn subclass_round_buttons(hwnd: HWND) {
     }
 }
 
-/// 连接页输入框：去掉系统边框后补 8px 圆角描边（在默认绘制之上补画）。
+/// 连接页输入框：去掉系统边框后补 8px 圆角描边。
+/// 单行 EDIT 默认把文字贴顶；这里收缩客户区，让一行文字在框内垂直居中，
+/// 圆角框与底色改在窗口 DC 上绘制（WM_NCPAINT + 每次 WM_PAINT 补画）。
 unsafe extern "system" fn input_edit_proc(
     hwnd: HWND,
     msg: u32,
@@ -4494,43 +4549,123 @@ unsafe extern "system" fn input_edit_proc(
     let prev: WNDPROC = std::mem::transmute::<isize, WNDPROC>(old);
     let res = CallWindowProcW(prev, hwnd, msg, wparam, lparam);
     match msg {
-        WM_PAINT => {
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-            if w > 4 && h > 4 {
-                let hdc = GetDC(hwnd);
-                if !hdc.is_invalid() {
-                    // 编辑框本体是方角：圆角以外的四角恢复成卡片白底
-                    let outer = CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom);
-                    let inner =
-                        CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, 16, 16);
-                    let outside = CreateRectRgn(0, 0, 0, 0);
-                    if CombineRgn(outside, outer, inner, RGN_DIFF) != RGN_ERROR {
-                        let _ = SelectClipRgn(hdc, outside);
-                        let _ = FillRect(hdc, &rc, cached_brush("set_card", set_card_bg()));
-                        let _ = SelectClipRgn(hdc, HRGN(null_mut()));
-                    }
-                    let pen = CreatePen(PS_SOLID, 1, set_input_line());
-                    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-                    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-                    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 16, 16);
-                    let _ = SelectObject(hdc, old_brush);
-                    let _ = SelectObject(hdc, old_pen);
-                    let _ = DeleteObject(HGDIOBJ(pen.0));
-                    let _ = DeleteObject(HGDIOBJ(outer.0));
-                    let _ = DeleteObject(HGDIOBJ(inner.0));
-                    let _ = DeleteObject(HGDIOBJ(outside.0));
-                    let _ = ReleaseDC(hwnd, hdc);
+        WM_NCCALCSIZE => {
+            let line_h = edit_line_height(hwnd);
+            if line_h > 0 {
+                if wparam.0 != 0 {
+                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                    center_edit_rect(&mut params.rgrc[0], line_h);
+                } else {
+                    let rc = &mut *(lparam.0 as *mut RECT);
+                    center_edit_rect(rc, line_h);
                 }
             }
+            res
         }
+        WM_NCPAINT => {
+            paint_input_frame(hwnd);
+            res
+        }
+        WM_PAINT => {
+            paint_input_frame(hwnd);
+            res
+        }
+        // 客户区上下留了空白但仍在窗口内：任何位置点击都应落到输入框上
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_SETFOCUS | WM_KILLFOCUS => {
             let _ = InvalidateRect(hwnd, None, TRUE);
+            res
         }
-        _ => {}
+        _ => res,
     }
-    res
+}
+
+/// 当前字体下一行文字的高度（含外部行距）。
+unsafe fn edit_line_height(hwnd: HWND) -> i32 {
+    let hfont = SendMessageW(hwnd, WM_GETFONT, WPARAM(0), LPARAM(0));
+    let hdc = GetDC(hwnd);
+    if hdc.is_invalid() {
+        return 0;
+    }
+    let old = if hfont.0 != 0 {
+        SelectObject(hdc, HGDIOBJ(hfont.0 as *mut c_void))
+    } else {
+        HGDIOBJ(null_mut())
+    };
+    let mut tm = TEXTMETRICW::default();
+    let ok = GetTextMetricsW(hdc, &mut tm);
+    if hfont.0 != 0 {
+        let _ = SelectObject(hdc, old);
+    }
+    let _ = ReleaseDC(hwnd, hdc);
+    if ok.as_bool() {
+        tm.tmHeight + tm.tmExternalLeading
+    } else {
+        0
+    }
+}
+
+/// 把客户区收缩为一行文字高并上下居中；左右各留 1px 给圆角描边。
+unsafe fn center_edit_rect(rc: &mut RECT, line_h: i32) {
+    rc.left += 1;
+    rc.right -= 1;
+    let h = rc.bottom - rc.top;
+    if h > line_h {
+        let extra = h - line_h;
+        rc.top += extra / 2;
+        rc.bottom -= extra - extra / 2;
+    }
+}
+
+/// 用窗口 DC 给输入框整框铺底色并描 8px 圆角边（含圆角外侧的卡片白底）。
+/// 只铺非客户区（上下留白和左右描边位），客户区里的文字保持默认绘制。
+unsafe fn paint_input_frame(hwnd: HWND) {
+    let hdc = GetWindowDC(hwnd);
+    if hdc.is_invalid() {
+        return;
+    }
+    let mut wr = RECT::default();
+    let mut cr = RECT::default();
+    if GetWindowRect(hwnd, &mut wr).is_err() || GetClientRect(hwnd, &mut cr).is_err() {
+        let _ = ReleaseDC(hwnd, hdc);
+        return;
+    }
+    let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+    let ch = cr.bottom - cr.top;
+    if w > 4 && h > 4 {
+        let full = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let top_off = ((h - ch) / 2).max(0);
+        if ch > 0 {
+            let _ = ExcludeClipRect(hdc, 1, top_off, w - 1, top_off + ch);
+        }
+        let _ = FillRect(hdc, &full, cached_brush("set_input", set_input_bg()));
+        let _ = SelectClipRgn(hdc, HRGN(null_mut()));
+        // 编辑框本体是方角：圆角以外的四角恢复成卡片白底
+        let outer = CreateRectRgn(0, 0, w, h);
+        let inner = CreateRoundRectRgn(0, 0, w + 1, h + 1, 16, 16);
+        let outside = CreateRectRgn(0, 0, 0, 0);
+        if CombineRgn(outside, outer, inner, RGN_DIFF) != RGN_ERROR {
+            let _ = SelectClipRgn(hdc, outside);
+            let _ = FillRect(hdc, &full, cached_brush("set_card", set_card_bg()));
+            let _ = SelectClipRgn(hdc, HRGN(null_mut()));
+        }
+        let pen = CreatePen(PS_SOLID, 1, set_input_line());
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        let _ = RoundRect(hdc, 0, 0, w, h, 16, 16);
+        let _ = SelectObject(hdc, old_brush);
+        let _ = SelectObject(hdc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let _ = DeleteObject(HGDIOBJ(outer.0));
+        let _ = DeleteObject(HGDIOBJ(inner.0));
+        let _ = DeleteObject(HGDIOBJ(outside.0));
+    }
+    let _ = ReleaseDC(hwnd, hdc);
 }
 
 /// 给连接页的地址 / 令牌输入框挂上圆角绘制（每个控件只挂一次）。
@@ -4544,15 +4679,28 @@ fn subclass_inputs(hwnd: HWND) {
                 continue;
             }
             let key = ctl.0 as isize;
-            let mut map = match old_wndprocs().lock() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if map.contains_key(&key) {
-                continue;
+            {
+                let mut map = match old_wndprocs().lock() {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if map.contains_key(&key) {
+                    continue;
+                }
+                let old = SetWindowLongPtrW(ctl, GWLP_WNDPROC, input_edit_proc as usize as isize);
+                map.insert(key, old);
             }
-            let old = SetWindowLongPtrW(ctl, GWLP_WNDPROC, input_edit_proc as usize as isize);
-            map.insert(key, old);
+            // 挂上子类后才能按字体收缩客户区；需主动触发一次 WM_NCCALCSIZE
+            // （锁必须在触发前释放，子类里还会再取同一把锁）
+            let _ = SetWindowPos(
+                ctl,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 }
@@ -5243,6 +5391,31 @@ fn ctl_bitmap_alpha(w: i32, h: i32, kind: u8) -> HBITMAP {
     hbm
 }
 
+/// 关于页图标颜色：与主色一致的墨青，比原先的灰蓝线和链接文字更协调。
+const ABOUT_ICON_RGB: (u8, u8, u8, u8) = (0x0B, 0x4F, 0x4A, 0xFF);
+
+/// 关于页 24×24 小按钮的线性图标：渲染一次后缓存 HBITMAP（设置页配色固定）。
+unsafe fn about_icon(
+    key: &'static str,
+    make: impl FnOnce() -> Option<tiny_skia::Pixmap>,
+) -> HBITMAP {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static MAP: OnceLock<Mutex<HashMap<&'static str, isize>>> = OnceLock::new();
+    let mut g = MAP
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    if let Some(v) = g.get(key) {
+        return HBITMAP(*v as *mut c_void);
+    }
+    let hbm = make()
+        .map(|pm| hbitmap_from_pixmap_alpha(&pm))
+        .unwrap_or_default();
+    g.insert(key, hbm.0 as isize);
+    hbm
+}
+
 /// 带 alpha 的贴图（AlphaBlend，滑块阴影/圆角能透出轨道）。
 unsafe fn blit_ctl_bitmap_alpha(hdc: HDC, hbm: HBITMAP, x: i32, y: i32, w: i32, h: i32) {
     if hbm.is_invalid() {
@@ -5348,10 +5521,16 @@ const THEME_VIEW_H: i32 = 486;
 /// 主题页滚动范围：4 行 × 216 + 单卡总高 202 − 可视高 486
 const THEME_SCROLL_MAX: i32 =
     4 * SCREEN_THEME_CARD_SPACING + SCREEN_THEME_CARD_TOTAL_H - THEME_VIEW_H;
-/// 滚动条控件消息（windows crate 未导出 SetScrollPos/SetScrollRange 的便捷封装）
-const SBM_SETRANGE_MSG: u32 = 0x00E2;
-const SBM_SETPOS_MSG: u32 = 0x00E0;
-const SBM_GETPOS_MSG: u32 = 0x00E8;
+/// 主题页自绘滚动条：5px 圆角滑块、上下留 2px、最短 36px（对齐设计稿，只画滑块不画轨道）。
+const SB_THUMB_W: i32 = 5;
+const SB_PAD: i32 = 2;
+const SB_MIN_THUMB_H: i32 = 36;
+/// 两个滚动条共用的状态：[0] 胶囊主题页，[1] 小屏主题页（只在 UI 线程读写）。
+static SB_POS: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+static SB_MAX: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+static SB_DRAG: AtomicUsize = AtomicUsize::new(usize::MAX);
+static SB_DRAG_OFF: AtomicI32 = AtomicI32::new(0);
+static SB_HOT: AtomicIsize = AtomicIsize::new(0);
 
 /// 主题页滚动容器的原窗口过程（子类化后用于把消息转回设置窗）
 static mut THEME_VIEW_PROC: isize = 0;
@@ -5379,6 +5558,207 @@ unsafe extern "system" fn theme_view_proc(
     }
     let proc: WNDPROC = std::mem::transmute(THEME_VIEW_PROC);
     CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+}
+
+/// 自绘滚动条的槽位（0 = 胶囊主题页，1 = 小屏主题页）。
+unsafe fn scrollbar_slot(hwnd: HWND) -> Option<usize> {
+    match GetDlgCtrlID(hwnd) as usize {
+        IDC_CAPTHEME_SCROLL => Some(0),
+        IDC_THEME_SCROLL => Some(1),
+        _ => None,
+    }
+}
+
+/// 滑块在控件内的纵向范围：(top, height)，按内容比例缩放。
+fn scrollbar_thumb(h: i32, max: i32, pos: i32) -> (i32, i32) {
+    let usable = (h - SB_PAD * 2).max(1);
+    if max <= 0 {
+        return (SB_PAD, usable);
+    }
+    let ratio = THEME_VIEW_H as f32 / (THEME_VIEW_H + max) as f32;
+    let th = ((usable as f32 * ratio) as i32).clamp(SB_MIN_THUMB_H.min(usable), usable);
+    let travel = (usable - th).max(1);
+    let t = pos.clamp(0, max) as f32 / max as f32;
+    (SB_PAD + (travel as f32 * t) as i32, th)
+}
+
+/// 把拖动后的偏移转给父窗口（由父窗口统一移动卡片、重绘容器）。
+unsafe fn scrollbar_notify(hwnd: HWND, next: i32) {
+    let msg = if GetDlgCtrlID(hwnd) as usize == IDC_CAPTHEME_SCROLL {
+        WM_SETTINGS_CAPTHEME_SCROLL
+    } else {
+        WM_SETTINGS_THEME_SCROLL
+    };
+    if let Ok(parent) = GetParent(hwnd) {
+        let _ = SendMessageW(parent, msg, WPARAM(next as usize), LPARAM(0));
+    }
+}
+
+/// 主题页自绘滚动条：细圆角滑块，悬停加深、可拖动，点击空白处翻一屏。
+/// 原生 SCROLLBAR 的箭头与灰槽在浅色卡片上太突兀，这里按设计稿改为 5px 滑块。
+unsafe extern "system" fn theme_scrollbar_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let Some(slot) = scrollbar_slot(hwnd) else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    let id = GetDlgCtrlID(hwnd) as usize;
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let _ = FillRect(hdc, &rc, cached_brush("set_card", set_card_bg()));
+            let max = SB_MAX[slot].load(Ordering::Relaxed);
+            if max > 0 {
+                let pos = SB_POS[slot].load(Ordering::Relaxed);
+                let (top, th) = scrollbar_thumb(rc.bottom, max, pos);
+                let x = (rc.right - SB_THUMB_W) / 2;
+                let hot = SB_HOT.load(Ordering::Relaxed) == hwnd.0 as isize;
+                let dragging = SB_DRAG.load(Ordering::Relaxed) == id;
+                let (key, color) = if dragging {
+                    ("set_sb_thumb_drag", settings_rgb(0xB4, 0xBD, 0xC8))
+                } else if hot {
+                    ("set_sb_thumb_hot", settings_rgb(0xC8, 0xD0, 0xD9))
+                } else {
+                    ("set_sb_thumb", settings_rgb(0xDC, 0xE1, 0xE7))
+                };
+                let old_brush = SelectObject(hdc, HGDIOBJ(cached_brush(key, color).0));
+                let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+                let _ = RoundRect(
+                    hdc,
+                    x,
+                    top,
+                    x + SB_THUMB_W,
+                    top + th,
+                    SB_THUMB_W,
+                    SB_THUMB_W,
+                );
+                let _ = SelectObject(hdc, old_brush);
+                let _ = SelectObject(hdc, old_pen);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let y = (lparam.0 >> 16) as i16 as i32;
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let max = SB_MAX[slot].load(Ordering::Relaxed);
+            if max > 0 {
+                let pos = SB_POS[slot].load(Ordering::Relaxed);
+                let (top, th) = scrollbar_thumb(rc.bottom, max, pos);
+                if y >= top && y < top + th {
+                    SB_DRAG.store(id, Ordering::Relaxed);
+                    SB_DRAG_OFF.store(y - top, Ordering::Relaxed);
+                    let _ = SetCapture(hwnd);
+                    let _ = InvalidateRect(hwnd, None, FALSE);
+                } else {
+                    let next = if y < top {
+                        pos - THEME_VIEW_H
+                    } else {
+                        pos + THEME_VIEW_H
+                    };
+                    scrollbar_notify(hwnd, next);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let dragging = SB_DRAG.load(Ordering::Relaxed) == id;
+            if dragging {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let max = SB_MAX[slot].load(Ordering::Relaxed);
+                if max > 0 {
+                    let y = (lparam.0 >> 16) as i16 as i32;
+                    let usable = (rc.bottom - SB_PAD * 2).max(1);
+                    let (_, th) = scrollbar_thumb(rc.bottom, max, 0);
+                    let travel = (usable - th).max(1);
+                    let top =
+                        (y - SB_DRAG_OFF.load(Ordering::Relaxed)).clamp(SB_PAD, SB_PAD + travel);
+                    let pos = ((top - SB_PAD) as f32 / travel as f32 * max as f32).round() as i32;
+                    scrollbar_notify(hwnd, pos);
+                }
+            } else {
+                let me = hwnd.0 as isize;
+                if SB_HOT.swap(me, Ordering::Relaxed) != me {
+                    let _ = InvalidateRect(hwnd, None, FALSE);
+                }
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if SB_DRAG.load(Ordering::Relaxed) == id {
+                SB_DRAG.store(usize::MAX, Ordering::Relaxed);
+                let _ = ReleaseCapture();
+                let _ = InvalidateRect(hwnd, None, FALSE);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let me = hwnd.0 as isize;
+            if SB_HOT
+                .compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                let _ = InvalidateRect(hwnd, None, FALSE);
+            }
+            LRESULT(0)
+        }
+        // 鼠标停在滚动条上滚轮：仍交给父窗口按当前页滚动
+        WM_MOUSEWHEEL => {
+            if let Ok(parent) = GetParent(hwnd) {
+                let _ = SendMessageW(parent, msg, wparam, lparam);
+            }
+            LRESULT(0)
+        }
+        _ => {
+            let old = old_wndprocs()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&(hwnd.0 as isize)).copied())
+                .unwrap_or(0);
+            let prev: WNDPROC = std::mem::transmute::<isize, WNDPROC>(old);
+            CallWindowProcW(prev, hwnd, msg, wparam, lparam)
+        }
+    }
+}
+
+/// 给主题页滚动条挂自绘过程，并记录滚动范围（每个控件只挂一次）。
+fn subclass_scrollbar(ctl: HWND, slot: usize, max: i32) {
+    unsafe {
+        if ctl.is_invalid() {
+            return;
+        }
+        SB_MAX[slot].store(max, Ordering::Relaxed);
+        SB_POS[slot].store(0, Ordering::Relaxed);
+        let key = ctl.0 as isize;
+        let mut map = match old_wndprocs().lock() {
+            Ok(m) => m,
+            Err(_) => return,
+        };
+        if map.contains_key(&key) {
+            return;
+        }
+        let old = SetWindowLongPtrW(
+            ctl,
+            GWLP_WNDPROC,
+            theme_scrollbar_proc as *const () as usize as isize,
+        );
+        map.insert(key, old);
+    }
 }
 
 unsafe fn draw_screen_theme_card(
@@ -5770,7 +6150,10 @@ unsafe fn draw_chip(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT) {
     let (bg, line) = if on {
         (set_accent_soft(), settings_rgb(0xD3, 0xE6, 0xE2))
     } else {
-        (set_card_bg(), set_line())
+        (
+            settings_rgb(0xF7, 0xF9, 0xFA),
+            settings_rgb(0xE2, 0xE6, 0xEB),
+        )
     };
     let brush = cached_brush(if on { "set_chip_on" } else { "set_chip_off" }, bg);
     let pen = cached_pen(
@@ -5795,6 +6178,21 @@ unsafe fn draw_chip(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT) {
     let _ = SelectObject(hdc, old_brush);
     let _ = SelectObject(hdc, old_pen);
 
+    // 左侧 14px 设备图标（CPU / 内存 / 显卡 / 网络 / 硬盘）
+    let icon = 14;
+    let idx = SCREEN_ITEM_LABELS
+        .iter()
+        .position(|l| *l == label)
+        .unwrap_or(0);
+    blit_ctl_bitmap_alpha(
+        hdc,
+        ctl_bitmap_alpha(icon, icon, CTL_KIND_DEVICE_ICON + idx as u8),
+        rc.left + 10,
+        rc.top + (rc.bottom - rc.top - icon) / 2,
+        icon,
+        icon,
+    );
+
     if !font.is_invalid() {
         let _ = SelectObject(hdc, HGDIOBJ(font.0));
     }
@@ -5802,9 +6200,9 @@ unsafe fn draw_chip(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT) {
     let _ = SetTextColor(hdc, if on { set_teal() } else { set_text2() });
     let mut text: Vec<u16> = label.encode_utf16().collect();
     let mut trc = RECT {
-        left: rc.left + 12,
+        left: rc.left + 10 + icon + 6,
         top: rc.top,
-        right: if on { rc.right - 30 } else { rc.right - 12 },
+        right: if on { rc.right - 30 } else { rc.right - 10 },
         bottom: rc.bottom,
     };
     let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
@@ -5886,6 +6284,299 @@ unsafe fn draw_select(hdc: HDC, rc: RECT, label: &str, font: HFONT) {
     let _ = SelectObject(hdc, old_pen);
 }
 
+/// 关于页标签前的 13px 小图标：0 ✓ / 1 ⓘ / 2 地球 / 3 对话气泡。
+unsafe fn draw_about_label_icon(hdc: HDC, kind: usize, x: i32, y: i32) {
+    let pen = cached_pen("set_about_icon", set_hint_light());
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    match kind {
+        0 => {
+            let _ = MoveToEx(hdc, x + 2, y + 7, None);
+            let _ = LineTo(hdc, x + 5, y + 10);
+            let _ = LineTo(hdc, x + 11, y + 3);
+        }
+        1 => {
+            let _ = Ellipse(hdc, x + 1, y + 1, x + 12, y + 12);
+            let _ = MoveToEx(hdc, x + 7, y + 5, None);
+            let _ = LineTo(hdc, x + 7, y + 6);
+            let _ = MoveToEx(hdc, x + 7, y + 7, None);
+            let _ = LineTo(hdc, x + 7, y + 10);
+        }
+        2 => {
+            let _ = Ellipse(hdc, x + 1, y + 1, x + 12, y + 12);
+            let _ = MoveToEx(hdc, x + 1, y + 6, None);
+            let _ = LineTo(hdc, x + 12, y + 6);
+            let _ = Ellipse(hdc, x + 4, y + 1, x + 9, y + 12);
+        }
+        _ => {
+            let _ = RoundRect(hdc, x + 1, y + 2, x + 12, y + 10, 6, 6);
+            let _ = MoveToEx(hdc, x + 4, y + 10, None);
+            let _ = LineTo(hdc, x + 3, y + 12);
+            let _ = LineTo(hdc, x + 6, y + 10);
+            let _ = MoveToEx(hdc, x + 4, y + 5, None);
+            let _ = LineTo(hdc, x + 9, y + 5);
+            let _ = MoveToEx(hdc, x + 4, y + 7, None);
+            let _ = LineTo(hdc, x + 7, y + 7);
+        }
+    }
+    let _ = SelectObject(hdc, old_brush);
+    let _ = SelectObject(hdc, old_pen);
+}
+
+/// 关于页卡片小标题：13px 图标 + 11px 浅灰文字。
+unsafe fn draw_about_label(hdc: HDC, rc: RECT, text: &str, kind: usize, font: HFONT) {
+    let _ = FillRect(hdc, &rc, cached_brush("set_card", set_card_bg()));
+    let icon = 13;
+    let cy = (rc.top + rc.bottom) / 2;
+    draw_about_label_icon(hdc, kind, rc.left, cy - icon / 2);
+    if !font.is_invalid() {
+        let _ = SelectObject(hdc, HGDIOBJ(font.0));
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, set_hint_light());
+    let mut buf: Vec<u16> = text.encode_utf16().collect();
+    let mut trc = RECT {
+        left: rc.left + icon + 6,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+    };
+    let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let _ = DrawTextW(hdc, &mut buf, &mut trc, fmt);
+}
+
+/// 关于页版本药丸：白底 + 主色描边 + 主色小字。
+unsafe fn draw_about_pill(hdc: HDC, rc: RECT, text: &str, font: HFONT) {
+    let _ = FillRect(
+        hdc,
+        &rc,
+        cached_brush("set_about_hero", settings_rgb(0xF1, 0xF8, 0xF6)),
+    );
+    let old_brush = SelectObject(hdc, HGDIOBJ(cached_brush("set_pill_bg", set_card_bg()).0));
+    let old_pen = SelectObject(
+        hdc,
+        HGDIOBJ(cached_pen("set_pill_line", set_btn_primary_line()).0),
+    );
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 22, 22);
+    let _ = SelectObject(hdc, old_brush);
+    let _ = SelectObject(hdc, old_pen);
+    if !font.is_invalid() {
+        let _ = SelectObject(hdc, HGDIOBJ(font.0));
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, set_teal());
+    let mut buf: Vec<u16> = text.encode_utf16().collect();
+    let mut trc = rc;
+    let fmt = DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let _ = DrawTextW(hdc, &mut buf, &mut trc, fmt);
+}
+
+/// 关于页更新状态：圆点 + 状态文字 + 右侧「检查更新」。
+unsafe fn draw_about_update(hdc: HDC, rc: RECT, text: &str, font: HFONT, small: HFONT) {
+    let _ = FillRect(hdc, &rc, cached_brush("set_card", set_card_bg()));
+    let (dot_key, dot, ink) = if text.contains("已是最新") {
+        ("set_dot_ok", set_ok(), set_text())
+    } else if text.contains("失败") || text.contains("无法") {
+        (
+            "set_dot_bad",
+            settings_rgb(0xD9, 0x4A, 0x4A),
+            settings_rgb(0xC0, 0x39, 0x39),
+        )
+    } else if text.contains("正在") {
+        ("set_dot_warn", settings_rgb(0xD9, 0x9A, 0x2B), set_text())
+    } else {
+        ("set_dot_teal", set_teal(), set_teal())
+    };
+    let cy = (rc.top + rc.bottom) / 2;
+    let cx = rc.left + 8;
+    // 已是最新：绿点外加一圈浅绿柔光
+    if text.contains("已是最新") {
+        let old_brush = SelectObject(hdc, HGDIOBJ(cached_brush("set_ok_soft", set_ok_soft()).0));
+        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        let _ = Ellipse(hdc, cx - 7, cy - 7, cx + 7, cy + 7);
+        let _ = SelectObject(hdc, old_brush);
+        let _ = SelectObject(hdc, old_pen);
+    }
+    let old_brush = SelectObject(hdc, HGDIOBJ(cached_brush(dot_key, dot).0));
+    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    let _ = Ellipse(hdc, cx - 3, cy - 3, cx + 4, cy + 4);
+    let _ = SelectObject(hdc, old_brush);
+    let _ = SelectObject(hdc, old_pen);
+    if !font.is_invalid() {
+        let _ = SelectObject(hdc, HGDIOBJ(font.0));
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, ink);
+    let mut buf: Vec<u16> = text.encode_utf16().collect();
+    let mut trc = RECT {
+        left: rc.left + 20,
+        top: rc.top,
+        right: rc.right - 58,
+        bottom: rc.bottom,
+    };
+    let fmt = DRAW_TEXT_FORMAT(
+        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0 | DT_NOPREFIX.0,
+    );
+    let _ = DrawTextW(hdc, &mut buf, &mut trc, fmt);
+    if !small.is_invalid() {
+        let _ = SelectObject(hdc, HGDIOBJ(small.0));
+    }
+    let _ = SetTextColor(hdc, set_teal());
+    let mut action: Vec<u16> = "检查更新".encode_utf16().collect();
+    let mut arc = RECT {
+        left: rc.right - 56,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+    };
+    let afmt = DRAW_TEXT_FORMAT(DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let _ = DrawTextW(hdc, &mut action, &mut arc, afmt);
+}
+
+/// 关于页右上角 24×24 小方按钮（外链 / 复制共用外壳）。
+unsafe fn draw_about_icon_button(hdc: HDC, bx: i32, by: i32) {
+    let old_brush = SelectObject(
+        hdc,
+        HGDIOBJ(cached_brush("set_about_btn_bg", settings_rgb(0xFA, 0xFB, 0xFC)).0),
+    );
+    let old_pen = SelectObject(
+        hdc,
+        HGDIOBJ(cached_pen("set_about_btn_line", set_btn_line()).0),
+    );
+    let _ = RoundRect(hdc, bx, by, bx + 24, by + 24, 12, 12);
+    let _ = SelectObject(hdc, old_brush);
+    let _ = SelectObject(hdc, old_pen);
+}
+
+/// 关于页官方网站卡片：青色链接 + 浅青下划线 + 右侧外链按钮。
+unsafe fn draw_about_blog(hdc: HDC, rc: RECT, url: &str, font: HFONT) {
+    let _ = FillRect(hdc, &rc, cached_brush("set_card", set_card_bg()));
+    let by = (rc.top + rc.bottom) / 2 - 12;
+    draw_about_icon_button(hdc, rc.right - 24, by);
+    let icon = about_icon("about_icon_external", || {
+        crate::icons::external_link(16, ABOUT_ICON_RGB)
+    });
+    blit_ctl_bitmap_alpha(hdc, icon, rc.right - 20, by + 4, 16, 16);
+    if !font.is_invalid() {
+        let _ = SelectObject(hdc, HGDIOBJ(font.0));
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, set_teal());
+    let mut buf: Vec<u16> = url.encode_utf16().collect();
+    let mut size = SIZE::default();
+    let _ = GetTextExtentPoint32W(hdc, &buf, &mut size);
+    let mut trc = RECT {
+        left: rc.left,
+        top: rc.top,
+        right: rc.right - 32,
+        bottom: rc.bottom,
+    };
+    let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let _ = DrawTextW(hdc, &mut buf, &mut trc, fmt);
+    let underline = cached_pen("set_about_link_line", settings_rgb(0xA9, 0xCF, 0xC9));
+    let underline_old_pen = SelectObject(hdc, HGDIOBJ(underline.0));
+    let cy = (rc.top + rc.bottom) / 2 + 8;
+    let _ = MoveToEx(hdc, rc.left, cy, None);
+    let _ = LineTo(hdc, rc.left + size.cx, cy);
+    let _ = SelectObject(hdc, underline_old_pen);
+}
+
+/// 关于页 hero 行官网：灰标签 + 青色地址 + 浅青下划线，整块可点击。
+unsafe fn draw_about_hero_link(hdc: HDC, rc: RECT, label: &str, url: &str, font: HFONT) {
+    let _ = FillRect(
+        hdc,
+        &rc,
+        cached_brush("set_about_hero", settings_rgb(0xF1, 0xF8, 0xF6)),
+    );
+    if !font.is_invalid() {
+        let _ = SelectObject(hdc, HGDIOBJ(font.0));
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let mut lab: Vec<u16> = label.encode_utf16().collect();
+    let mut lsize = SIZE::default();
+    let _ = GetTextExtentPoint32W(hdc, &lab, &mut lsize);
+    let mut lrc = RECT {
+        left: rc.left,
+        top: rc.top,
+        right: rc.left + lsize.cx,
+        bottom: rc.bottom,
+    };
+    let _ = SetTextColor(hdc, set_text2());
+    let _ = DrawTextW(hdc, &mut lab, &mut lrc, fmt);
+    let mut buf: Vec<u16> = url.encode_utf16().collect();
+    let mut size = SIZE::default();
+    let _ = GetTextExtentPoint32W(hdc, &buf, &mut size);
+    // 标签与地址之间留 6px，避免贴在一起
+    let x = rc.left + lsize.cx + 6;
+    let mut trc = RECT {
+        left: x,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+    };
+    let _ = SetTextColor(hdc, set_teal());
+    let _ = DrawTextW(hdc, &mut buf, &mut trc, fmt);
+    let underline = cached_pen("set_about_link_line", settings_rgb(0xA9, 0xCF, 0xC9));
+    let old_pen = SelectObject(hdc, HGDIOBJ(underline.0));
+    let cy = (rc.top + rc.bottom) / 2 + 8;
+    let _ = MoveToEx(hdc, x, cy, None);
+    let _ = LineTo(hdc, x + size.cx, cy);
+    let _ = SelectObject(hdc, old_pen);
+}
+
+/// 关于页问题反馈：群号 + 右侧复制按钮。
+unsafe fn draw_about_qq(hdc: HDC, rc: RECT, text: &str, font: HFONT) {
+    let _ = FillRect(hdc, &rc, cached_brush("set_card", set_card_bg()));
+    let by = (rc.top + rc.bottom) / 2 - 12;
+    draw_about_icon_button(hdc, rc.right - 24, by);
+    let icon = about_icon("about_icon_copy", || crate::icons::copy(16, ABOUT_ICON_RGB));
+    blit_ctl_bitmap_alpha(hdc, icon, rc.right - 20, by + 4, 16, 16);
+    if !font.is_invalid() {
+        let _ = SelectObject(hdc, HGDIOBJ(font.0));
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, set_text());
+    let mut buf: Vec<u16> = text.encode_utf16().collect();
+    let mut trc = RECT {
+        left: rc.left,
+        top: rc.top,
+        right: rc.right - 32,
+        bottom: rc.bottom,
+    };
+    let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let _ = DrawTextW(hdc, &mut buf, &mut trc, fmt);
+}
+
+/// 关于页「已复制」气泡：复制按钮左侧，深色胶囊底 + 白字，短暂停留。
+unsafe fn draw_about_copied(hdc: HDC, rc: RECT, font: HFONT) {
+    let (w, h) = (64, 24);
+    let x = rc.right - 24 - 8 - w;
+    let y = (rc.top + rc.bottom) / 2 - h / 2;
+    let old_brush = SelectObject(
+        hdc,
+        HGDIOBJ(cached_brush("set_about_copied_bg", settings_rgb(0x2F, 0x36, 0x3E)).0),
+    );
+    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    let _ = RoundRect(hdc, x, y, x + w, y + h, 12, 12);
+    let _ = SelectObject(hdc, old_brush);
+    let _ = SelectObject(hdc, old_pen);
+    if !font.is_invalid() {
+        let _ = SelectObject(hdc, HGDIOBJ(font.0));
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, settings_rgb(0xFF, 0xFF, 0xFF));
+    let mut buf: Vec<u16> = "已复制".encode_utf16().collect();
+    let mut trc = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    let fmt = DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let _ = DrawTextW(hdc, &mut buf, &mut trc, fmt);
+}
+
 /// 分段控件的一颗：灰底轨道 + 选中项白底小卡（参考图样式，抗锯齿）。
 unsafe fn draw_segment(hdc: HDC, rc: RECT, label: &str, checked: bool, font: HFONT, id: usize) {
     let (round_l, round_r) = segment_corners(id);
@@ -5907,17 +6598,6 @@ unsafe fn draw_segment(hdc: HDC, rc: RECT, label: &str, checked: bool, font: HFO
     let mut trc = rc;
     let fmt = DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
     let _ = DrawTextW(hdc, &mut text, &mut trc, fmt);
-}
-
-/// 分组标题右侧的收起 / 展开箭头（抗锯齿位图）。
-unsafe fn draw_chevron(hdc: HDC, rc: RECT, collapsed: bool) {
-    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-    let kind = if collapsed {
-        CTL_KIND_CHEVRON
-    } else {
-        CTL_KIND_CHEVRON + 1
-    };
-    blit_ctl_bitmap(hdc, ctl_bitmap(w, h, kind), rc.left, rc.top, w, h);
 }
 
 /// 悬停 / 按下时的按钮底色：主按钮（确定）用墨青的亮暗两档，次按钮用浅灰两档。
@@ -6040,7 +6720,7 @@ fn settings_refresh_screen_buttons(hwnd: HWND, cfg: &crate::config::ScreenConfig
 /// 切页：只显示 `page` 那一页的控件，其余页整组隐藏。
 /// 覆盖静态标签、编辑框、复选框、单选钮与分隔线（都按 ID 定位）。
 /// 卡片小标题 / 说明行：统一切成 11px 小字（不逐处 WM_SETFONT）。
-const LABEL_FONT_IDS: [usize; 13] = [
+const LABEL_FONT_IDS: [usize; 16] = [
     IDC_SEC_CONN,
     IDC_SEC_CARDS,
     IDC_CONN_LBL_UI,
@@ -6054,6 +6734,9 @@ const LABEL_FONT_IDS: [usize; 13] = [
     IDC_ABOUT_LBL_POSITION,
     IDC_ABOUT_LBL_BLOG,
     IDC_ABOUT_LBL_QQ,
+    IDC_SCREEN_LBL_MODEL,
+    IDC_SCREEN_ITEMS_HINT,
+    IDC_SCREEN_LBL_SUPPORT_HEAD,
 ];
 
 fn apply_settings_label_fonts(hwnd: HWND, font: HFONT) {
@@ -6268,52 +6951,6 @@ unsafe fn draw_tooltip(hdc: HDC, rc: RECT, text: &str, font: HFONT) {
     let _ = DrawTextW(hdc, &mut buf, &mut trc, fmt);
 }
 
-/// 小屏页「显示项目」单行开关所占高度（收起时把下方主题区整体上移）。
-const SCREEN_ITEMS_BLOCK_H: i32 = 38;
-
-/// 收起 / 展开「显示项目」：隐藏项目开关行，并把主题与刷新区整体平移到收起后的位置。
-/// `page_visible` 为 false（当前不在小屏页）时，开关行必须保持隐藏，
-/// 否则切页回到别的页会把这些开关「露」到当前页上。
-fn settings_apply_items_collapsed(hwnd: HWND, collapsed: bool, page_visible: bool) {
-    unsafe {
-        let show_items = page_visible && !collapsed;
-        for i in 0..SCREEN_ITEM_COUNT {
-            if let Ok(ctl) = GetDlgItem(hwnd, (IDC_SCREEN_ITEM_BASE + i) as i32) {
-                let _ = ShowWindow(ctl, if show_items { SW_SHOW } else { SW_HIDE });
-            }
-        }
-        // 小屏页基准 y＝84；下面是各控件在展开态的绝对 y（与 WM_CREATE 中的布局一致）
-        const S0: i32 = 84;
-        let shift = if collapsed { -SCREEN_ITEMS_BLOCK_H } else { 0 };
-        let moving = [
-            (IDC_SCREEN_SEP2, S0 + 180),
-            (IDC_SCREEN_LBL_REFRESH, S0 + 196),
-            (IDC_SCREEN_REFRESH_SELECT, S0 + 190),
-        ];
-        let mut origin = POINT::default();
-        let _ = ClientToScreen(hwnd, &mut origin);
-        for (id, y) in moving {
-            if let Ok(ctl) = GetDlgItem(hwnd, id as i32) {
-                let mut rc = RECT::default();
-                if GetWindowRect(ctl, &mut rc).is_ok() {
-                    let _ = SetWindowPos(
-                        ctl,
-                        None,
-                        rc.left - origin.x,
-                        y + shift,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-            }
-        }
-        if let Ok(btn) = GetDlgItem(hwnd, IDC_ITEMS_TOGGLE as i32) {
-            let _ = InvalidateRect(btn, None, TRUE);
-        }
-    }
-}
-
 /// 应用主题页滚动偏移：移动容器里的卡片并同步滚动条位置。
 fn apply_theme_scroll(state: &mut AppState, hwnd: HWND, offset: i32) {
     let off = offset.clamp(0, THEME_SCROLL_MAX);
@@ -6341,8 +6978,9 @@ fn apply_theme_scroll(state: &mut AppState, hwnd: HWND, offset: i32) {
         }
         // 旧位置露出的区域需要按底色重刷；TRUE = 连背景一起擦
         let _ = InvalidateRect(view, None, TRUE);
+        SB_POS[1].store(off, Ordering::Relaxed);
         if let Ok(sb) = GetDlgItem(hwnd, IDC_THEME_SCROLL as i32) {
-            let _ = SendMessageW(sb, SBM_SETPOS_MSG, WPARAM(off as usize), LPARAM(1));
+            let _ = InvalidateRect(sb, None, FALSE);
         }
     }
 }
@@ -6381,8 +7019,9 @@ fn apply_capsule_theme_scroll(state: &mut AppState, hwnd: HWND, offset: i32) {
             );
         }
         let _ = InvalidateRect(view, None, TRUE);
+        SB_POS[0].store(off, Ordering::Relaxed);
         if let Ok(sb) = GetDlgItem(hwnd, IDC_CAPTHEME_SCROLL as i32) {
-            let _ = SendMessageW(sb, SBM_SETPOS_MSG, WPARAM(off as usize), LPARAM(1));
+            let _ = InvalidateRect(sb, None, FALSE);
         }
     }
 }
@@ -6693,6 +7332,8 @@ fn settings_wndproc_impl(
     unsafe {
         match msg {
             WM_CREATE => {
+                // 每次打开设置窗都回到实时连接状态，不沿用上次的测试结果
+                state.conn_test_status = None;
                 const PAD: i32 = SETTINGS_PAD;
                 const CW: i32 = SETTINGS_CLIENT_W - PAD - 16; // 内容宽（392）
                 let font = state.settings_font;
@@ -6989,16 +7630,6 @@ fn settings_wndproc_impl(
                 );
                 mk_child(
                     "STATIC",
-                    "",
-                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
-                    PAD,
-                    c0 + 140,
-                    CW,
-                    1,
-                    IDC_CONN_SEP,
-                );
-                mk_child(
-                    "STATIC",
                     "界面",
                     WINDOW_STYLE(0),
                     PAD,
@@ -7274,73 +7905,91 @@ fn settings_wndproc_impl(
                 );
                 set_check(IDC_FS_CHK, state.config.capsule.hide_on_fullscreen);
 
-                // ---- 页三：小屏（状态 + 方向 + 可收起的显示项目 + 主题 + 刷新）----
-                let s0 = 84;
+                // ---- 页三：小屏（连接状态 / 方向与显示项目 / 刷新亮度与设备）----
                 mk_child(
                     "STATIC",
                     "连接状态",
                     WINDOW_STYLE(0),
                     PAD,
-                    s0 + 9,
+                    90,
                     80,
                     18,
                     IDC_SCREEN_LBL_STATUS,
                 );
+                // 卡片右上角：圆点 + 状态小字（自绘，1s 定时器刷新）
                 mk_child(
                     "STATIC",
                     "",
-                    WINDOW_STYLE(0),
-                    PAD + 88,
-                    s0 + 9,
-                    210,
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    PAD + CW - 260,
+                    90,
+                    260,
                     18,
                     IDC_SCREEN_STATUS,
                 );
-                // 右上角：开屏 / 关屏 / 重连
+                // 当前小屏行：左侧自动识别说明，右侧 开屏 / 关屏 / 重连
+                mk_child(
+                    "STATIC",
+                    "当前小屏",
+                    WINDOW_STYLE(0),
+                    PAD,
+                    122,
+                    72,
+                    18,
+                    IDC_SCREEN_LBL_CURRENT,
+                );
+                mk_child(
+                    "STATIC",
+                    "· 自动识别型号 / 分辨率",
+                    WINDOW_STYLE(0),
+                    PAD + 58,
+                    122,
+                    220,
+                    18,
+                    IDC_SCREEN_LBL_MODEL,
+                );
                 let screen_btns = [
                     ("开屏", 60, IDC_SCREEN_BTN_ON),
                     ("关屏", 60, IDC_SCREEN_BTN_OFF),
                     ("重连", 76, IDC_SCREEN_BTN_RE),
                 ];
-                let mut screen_btn_x = SETTINGS_CLIENT_W - 28 - 76 - 66 - 66;
+                let mut screen_btn_x = PAD + CW - (60 + 6 + 60 + 6 + 76);
                 for (label, w, id) in screen_btns {
                     mk_child(
                         "BUTTON",
                         label,
                         WINDOW_STYLE(BS_OWNERDRAW as u32),
                         screen_btn_x,
-                        s0,
+                        118,
                         w,
                         30,
                         id,
                     );
                     screen_btn_x += w + 6;
                 }
-                // 外接小屏（图灵智显）显示方向
+                // 外接小屏（图灵智显）显示方向：卡二顶部整行四等分
                 mk_child(
                     "STATIC",
                     "小屏方向",
                     WINDOW_STYLE(0),
                     PAD,
-                    s0 + 53,
+                    191,
                     124,
                     18,
                     IDC_SCREEN_LBL_DIR,
                 );
-                let dir_w = [82, 96, 82, 96];
-                let mut dir_x = PAD + 132;
+                let dir_w = 130;
                 for (i, label) in SCREEN_LABELS.iter().enumerate() {
                     mk_child(
                         "BUTTON",
                         label,
                         WINDOW_STYLE(BS_OWNERDRAW as u32),
-                        dir_x,
-                        s0 + 46,
-                        dir_w[i],
+                        PAD + i as i32 * dir_w,
+                        213,
+                        dir_w,
                         32,
                         IDC_SCREEN_BASE + i,
                     );
-                    dir_x += dir_w[i];
                 }
                 let screen_idx = crate::config::SCREEN_ORIENTATIONS
                     .iter()
@@ -7349,21 +7998,10 @@ fn settings_wndproc_impl(
                 set_check(IDC_SCREEN_BASE + screen_idx, true);
                 mk_child(
                     "STATIC",
-                    "",
-                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
-                    PAD,
-                    s0 + 88,
-                    CW,
-                    1,
-                    IDC_SCREEN_SEP,
-                );
-                // 显示项目：标题行右侧 ⌄ 收起 / 展开
-                mk_child(
-                    "STATIC",
                     "显示项目",
                     WINDOW_STYLE(0),
                     PAD,
-                    s0 + 102,
+                    259,
                     80,
                     18,
                     IDC_SCREEN_LBL_ITEMS,
@@ -7374,22 +8012,21 @@ fn settings_wndproc_impl(
                     "",
                     WINDOW_STYLE(BS_OWNERDRAW as u32),
                     PAD + 60,
-                    s0 + 104,
+                    261,
                     16,
                     16,
                     IDC_HINT_ICON_BASE + 2,
                 );
                 mk_child(
-                    "BUTTON",
-                    "",
-                    WINDOW_STYLE(BS_OWNERDRAW as u32),
-                    PAD + CW - 32,
-                    s0 + 96,
-                    32,
-                    28,
-                    IDC_ITEMS_TOGGLE,
+                    "STATIC",
+                    "点击标签切换显示",
+                    WINDOW_STYLE(SS_RIGHT_STYLE),
+                    PAD + CW - 260,
+                    259,
+                    260,
+                    18,
+                    IDC_SCREEN_ITEMS_HINT,
                 );
-                // 5 个项目：单行 5 列，开关在每格右侧
                 let screen_items = [
                     state.config.screen.cpu,
                     state.config.screen.memory,
@@ -7397,39 +8034,29 @@ fn settings_wndproc_impl(
                     state.config.screen.network,
                     state.config.screen.disk,
                 ];
-                // 5 个项目：单行 chip（选中为主色浅底 + 对勾）
+                // 5 个项目：单行 chip（图标 + 选中浅主色底 + 对勾）
                 for (i, label) in SCREEN_ITEM_LABELS.iter().enumerate() {
                     mk_child(
                         "BUTTON",
                         label,
                         WINDOW_STYLE(BS_OWNERDRAW as u32),
                         PAD + i as i32 * 102,
-                        s0 + 130,
+                        287,
                         96,
-                        30,
+                        32,
                         IDC_SCREEN_ITEM_BASE + i,
                     );
                     set_check(IDC_SCREEN_ITEM_BASE + i, screen_items[i]);
                 }
 
-                // 刷新频率：1 / 2 / 3 / 5 秒（主题已移到「小屏主题」页）
-                mk_child(
-                    "STATIC",
-                    "",
-                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
-                    PAD,
-                    s0 + 180,
-                    CW,
-                    1,
-                    IDC_SCREEN_SEP2,
-                );
+                // 卡三：刷新频率 / 亮度两列
                 mk_child(
                     "STATIC",
                     "刷新频率",
                     WINDOW_STYLE(0),
                     PAD,
-                    s0 + 196,
-                    80,
+                    355,
+                    100,
                     18,
                     IDC_SCREEN_LBL_REFRESH,
                 );
@@ -7441,10 +8068,10 @@ fn settings_wndproc_impl(
                     "BUTTON",
                     "",
                     WINDOW_STYLE(BS_OWNERDRAW as u32),
-                    PAD + 88,
-                    s0 + 190,
-                    120,
-                    30,
+                    PAD,
+                    377,
+                    250,
+                    32,
                     IDC_SCREEN_REFRESH_SELECT,
                 );
                 SetWindowLongPtrW(refresh_sel, GWLP_USERDATA, refresh_idx as isize);
@@ -7453,9 +8080,9 @@ fn settings_wndproc_impl(
                     "STATIC",
                     "亮度",
                     WINDOW_STYLE(0),
-                    PAD,
-                    s0 + 240,
-                    80,
+                    PAD + 270,
+                    355,
+                    120,
                     18,
                     IDC_SCREEN_LBL_BRIGHT,
                 );
@@ -7464,9 +8091,9 @@ fn settings_wndproc_impl(
                     "BUTTON",
                     "",
                     WINDOW_STYLE(BS_OWNERDRAW as u32),
-                    PAD + 88,
-                    s0 + 233,
-                    340,
+                    PAD + 270,
+                    377,
+                    250,
                     32,
                     IDC_BRIGHT_SLIDER,
                 );
@@ -7478,9 +8105,9 @@ fn settings_wndproc_impl(
                 mk_child(
                     "STATIC",
                     &format!("{bright}%"),
-                    WINDOW_STYLE(0),
-                    PAD + 440,
-                    s0 + 240,
+                    WINDOW_STYLE(SS_RIGHT_STYLE),
+                    PAD + CW - 60,
+                    355,
                     60,
                     18,
                     IDC_BRIGHT_VALUE,
@@ -7493,20 +8120,31 @@ fn settings_wndproc_impl(
                     "小屏接在",
                     WINDOW_STYLE(0),
                     PAD,
-                    s0 + 272,
+                    423,
                     124,
                     18,
                     IDC_SCREEN_LBL_POS,
                 );
+                // 「小屏接在」旁的 ⓘ：悬停查看 NAS 端说明
+                mk_child(
+                    "BUTTON",
+                    "",
+                    WINDOW_STYLE(BS_OWNERDRAW as u32),
+                    PAD + 60,
+                    424,
+                    16,
+                    16,
+                    IDC_HINT_ICON_BASE + 5,
+                );
                 let pos_w = [82, 96];
-                let mut pos_x = PAD + 132;
+                let mut pos_x = PAD + CW - 178;
                 for (i, label) in SCREEN_POS_LABELS.iter().enumerate() {
                     mk_child(
                         "BUTTON",
                         label,
                         WINDOW_STYLE(BS_OWNERDRAW as u32),
                         pos_x,
-                        s0 + 265,
+                        416,
                         pos_w[i],
                         32,
                         IDC_SCREEN_POS_BASE + i,
@@ -7518,25 +8156,25 @@ fn settings_wndproc_impl(
                     .position(|v| *v == state.config.screen.position)
                     .unwrap_or(0);
                 set_check(IDC_SCREEN_POS_BASE + pos_idx, true);
+                // 支持的小屏：放在卡片外的页脚说明
                 mk_child(
                     "STATIC",
-                    "选「NAS 端」后本机不再占用屏幕（设备需插在 NAS 上）",
+                    "支持的小屏",
                     WINDOW_STYLE(0),
                     PAD,
-                    s0 + 301,
-                    528,
+                    492,
+                    120,
                     18,
-                    IDC_SCREEN_LBL_POS_HINT,
+                    IDC_SCREEN_LBL_SUPPORT_HEAD,
                 );
-                // 卡片下方写明适配范围：避免用户以为任意 USB 副屏接上就能用
                 mk_child(
                     "STATIC",
-                    "设备支持：图灵智显 3.5 英寸（320×480，USB CDC）",
-                    WINDOW_STYLE(0),
+                    "图灵智显 3.5 英寸 320×480",
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
                     PAD,
-                    s0 + 339,
-                    528,
-                    18,
+                    514,
+                    230,
+                    28,
                     IDC_SCREEN_LBL_SUPPORT,
                 );
                 settings_refresh_screen_buttons(hwnd, &state.config.screen);
@@ -7565,21 +8203,16 @@ fn settings_wndproc_impl(
                     IDC_CAPTHEME_VIEW,
                 );
                 let cap_sb = mk_child(
-                    "SCROLLBAR",
+                    "STATIC",
                     "",
-                    WINDOW_STYLE(SBS_VERT as u32),
-                    752,
+                    WINDOW_STYLE(SS_NOTIFY_STYLE),
+                    748,
                     96,
-                    16,
+                    12,
                     486,
                     IDC_CAPTHEME_SCROLL,
                 );
-                let _ = SendMessageW(
-                    cap_sb,
-                    SBM_SETRANGE_MSG,
-                    WPARAM(0),
-                    LPARAM(capsule_theme_scroll_max(cap_themes.len()) as isize),
-                );
+                subclass_scrollbar(cap_sb, 0, capsule_theme_scroll_max(cap_themes.len()));
                 // 两个滚动容器共用同一个子类化过程，原过程只记录一次。
                 let old_view_proc =
                     SetWindowLongPtrW(cap_view, GWLP_WNDPROC, theme_view_proc as usize as isize);
@@ -7638,23 +8271,18 @@ fn settings_wndproc_impl(
                     486,
                     IDC_THEME_VIEW,
                 );
-                // 右侧垂直滚动条：内容高 634，可视 486，最大偏移 148
+                // 右侧自绘垂直滚动条：内容高 634，可视 486，最大偏移 148
                 let theme_sb = mk_child(
-                    "SCROLLBAR",
+                    "STATIC",
                     "",
-                    WINDOW_STYLE(SBS_VERT as u32),
-                    752,
+                    WINDOW_STYLE(SS_NOTIFY_STYLE),
+                    748,
                     96,
-                    16,
+                    12,
                     486,
                     IDC_THEME_SCROLL,
                 );
-                let _ = SendMessageW(
-                    theme_sb,
-                    SBM_SETRANGE_MSG,
-                    WPARAM(0),
-                    LPARAM(THEME_SCROLL_MAX as isize),
-                );
+                subclass_scrollbar(theme_sb, 1, THEME_SCROLL_MAX);
                 // 子类化容器：把卡片的绘制 / 点击 / 滚轮消息转回设置窗。
                 // 胶囊主题页的容器已先记下原过程（同为 STATIC 过程），这里不覆盖。
                 let old_view_proc =
@@ -7705,9 +8333,9 @@ fn settings_wndproc_impl(
                     "核桃胶囊",
                     WINDOW_STYLE(SS_LEFT_STYLE),
                     304,
-                    90,
+                    100,
                     420,
-                    32,
+                    30,
                     IDC_ABOUT_NAME,
                 );
                 if !state.about_title_font.is_invalid() {
@@ -7718,97 +8346,152 @@ fn settings_wndproc_impl(
                         LPARAM(1),
                     );
                 }
+                // hero meta：版本药丸 + 竖分隔线 + 作者 + 竖分隔线 + 官方网站
                 mk_child(
                     "STATIC",
-                    concat!("版本 ", env!("CARGO_PKG_VERSION"), "  ·  作者：蓝胖纸"),
-                    WINDOW_STYLE(SS_LEFT_STYLE),
+                    &format!("v{}", env!("CARGO_PKG_VERSION")),
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
                     304,
-                    126,
-                    420,
+                    130,
+                    72,
                     22,
                     IDC_ABOUT_VERSION,
                 );
-                // 2×2 卡片：更新状态 / 产品定位 / 官方博客 / 问题反馈
+                mk_child(
+                    "STATIC",
+                    "",
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    386,
+                    135,
+                    1,
+                    12,
+                    IDC_ABOUT_META_SEP,
+                );
+                mk_child(
+                    "STATIC",
+                    "作者：蓝胖纸",
+                    WINDOW_STYLE(SS_LEFT_STYLE),
+                    397,
+                    130,
+                    90,
+                    22,
+                    IDC_ABOUT_AUTHOR,
+                );
+                mk_child(
+                    "STATIC",
+                    "",
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    495,
+                    135,
+                    1,
+                    12,
+                    IDC_ABOUT_BLOG_SEP,
+                );
+                mk_child(
+                    "STATIC",
+                    ABOUT_BLOG_URL,
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE | SS_NOTIFY_STYLE),
+                    505,
+                    130,
+                    232,
+                    22,
+                    IDC_ABOUT_SITE_LINK,
+                );
+                // 2×2 卡片：更新状态 / 产品定位 / 官方网站 / 问题反馈
                 mk_child(
                     "STATIC",
                     "更新状态",
-                    WINDOW_STYLE(SS_LEFT_STYLE),
-                    216,
-                    212,
-                    236,
-                    16,
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    215,
+                    213,
+                    240,
+                    14,
                     IDC_ABOUT_LBL_UPDATE,
                 );
                 mk_child(
                     "STATIC",
                     &crate::update::display_text(),
-                    WINDOW_STYLE(SS_LEFT_STYLE | SS_NOTIFY_STYLE),
-                    216,
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE | SS_NOTIFY_STYLE),
+                    215,
                     236,
-                    236,
-                    40,
+                    240,
+                    20,
                     IDC_ABOUT_UPDATE,
                 );
                 mk_child(
                     "STATIC",
                     "产品定位",
-                    WINDOW_STYLE(SS_LEFT_STYLE),
-                    500,
-                    212,
-                    236,
-                    16,
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    497,
+                    213,
+                    240,
+                    14,
                     IDC_ABOUT_LBL_POSITION,
                 );
                 mk_child(
                     "STATIC",
-                    "让 NAS 状态一眼可见",
+                    "让 NAS 状态一目了然",
                     WINDOW_STYLE(SS_LEFT_STYLE),
-                    500,
+                    497,
                     236,
-                    236,
-                    40,
+                    240,
+                    20,
                     IDC_ABOUT_HINT,
                 );
                 mk_child(
                     "STATIC",
-                    "官方博客",
-                    WINDOW_STYLE(SS_LEFT_STYLE),
-                    216,
-                    312,
-                    236,
-                    16,
+                    "官方网站",
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    215,
+                    303,
+                    240,
+                    14,
                     IDC_ABOUT_LBL_BLOG,
                 );
                 mk_child(
                     "STATIC",
-                    &format!("博客：{ABOUT_BLOG_URL}"),
-                    WINDOW_STYLE(SS_LEFT_STYLE | SS_NOTIFY_STYLE),
-                    216,
-                    336,
-                    236,
+                    ABOUT_WEBSITE_URL,
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE | SS_NOTIFY_STYLE),
+                    215,
+                    326,
+                    240,
                     20,
                     IDC_ABOUT_BLOG,
                 );
                 mk_child(
                     "STATIC",
                     "问题反馈",
-                    WINDOW_STYLE(SS_LEFT_STYLE),
-                    500,
-                    312,
-                    236,
-                    16,
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    497,
+                    303,
+                    240,
+                    14,
                     IDC_ABOUT_LBL_QQ,
                 );
                 mk_child(
                     "STATIC",
-                    "QQ 群：2153084440",
-                    WINDOW_STYLE(SS_LEFT_STYLE),
-                    500,
-                    336,
-                    236,
+                    "QQ 群 2153084440",
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE | SS_NOTIFY_STYLE),
+                    497,
+                    326,
+                    240,
                     20,
                     IDC_ABOUT_QQ,
                 );
+                // 复制群号：隐藏 EDIT 承接 WM_COPY（不新增依赖）
+                let clip_edit = mk_child(
+                    "EDIT",
+                    "2153084440",
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    10,
+                    10,
+                    IDC_ABOUT_CLIP_EDIT,
+                );
+                if !clip_edit.is_invalid() {
+                    let _ = ShowWindow(clip_edit, SW_HIDE);
+                }
 
                 // ---- 底部按钮（右下角：取消＝浅灰，确定＝蓝实心，均自绘）----
                 let btn_w = 96;
@@ -7852,22 +8535,40 @@ fn settings_wndproc_impl(
                 // 建完控件先只显示当前页（连接），其余页隐藏
                 settings_show_page(hwnd, state.settings_tab);
                 settings_apply_page_header(hwnd, state.settings_tab);
-                state.settings_items_collapsed = false;
                 // 自绘按钮挂鼠标跟踪，补上悬停/按下的交互反馈
                 subclass_round_buttons(hwnd);
                 subclass_hint_icons(hwnd);
                 subclass_inputs(hwnd);
                 // 小屏连接状态：先填一次，再每秒刷新（脚本 2s 一帧心跳）
                 settings_update_screen_status(hwnd, &state.config.screen);
-                settings_update_conn_status(hwnd, &state.shared);
+                settings_update_conn_status(hwnd, state);
                 let _ = SetTimer(hwnd, IDT_SETTINGS_STATUS, 1000, None);
                 LRESULT(0)
             }
             // 小屏连接状态：定时读脚本心跳刷新，切页时也立刻刷一次
             WM_TIMER if wparam.0 == IDT_SETTINGS_STATUS => {
                 settings_update_screen_status(hwnd, &state.config.screen);
-                settings_update_conn_status(hwnd, &state.shared);
+                settings_update_conn_status(hwnd, state);
                 refresh_about_update(hwnd);
+                LRESULT(0)
+            }
+            // 「测试连接」完成：服务器卡片右上角同步显示测试结果
+            WM_SETTINGS_TEST_DONE => {
+                state.conn_test_status = Some(if wparam.0 == 1 {
+                    "连接成功"
+                } else {
+                    "连接失败"
+                });
+                settings_update_conn_status(hwnd, state);
+                LRESULT(0)
+            }
+            // 「已复制」气泡到点消失
+            WM_TIMER if wparam.0 == IDT_ABOUT_COPIED => {
+                let _ = KillTimer(hwnd, IDT_ABOUT_COPIED);
+                state.about_copied_until = None;
+                if let Ok(btn) = GetDlgItem(hwnd, IDC_ABOUT_QQ as i32) {
+                    let _ = InvalidateRect(btn, None, TRUE);
+                }
                 LRESULT(0)
             }
             // 透明度滑条被拖动：即时预览（不写盘）；松手后由 WM_SETTINGS_OPACITY_DONE 落盘
@@ -7887,27 +8588,13 @@ fn settings_wndproc_impl(
                 LRESULT(0)
             }
             // 悬停说明图标：显示 / 收起气泡
-            // 主题页滚动：拖滚动条 / 点箭头 / 滚轮
-            WM_VSCROLL => {
-                match state.settings_tab {
-                    2 => {
-                        if let Ok(sb) = unsafe { GetDlgItem(hwnd, IDC_CAPTHEME_SCROLL as i32) } {
-                            let pos = unsafe {
-                                SendMessageW(sb, SBM_GETPOS_MSG, WPARAM(0), LPARAM(0)).0 as i32
-                            };
-                            apply_capsule_theme_scroll(state, hwnd, pos);
-                        }
-                    }
-                    4 => {
-                        if let Ok(sb) = unsafe { GetDlgItem(hwnd, IDC_THEME_SCROLL as i32) } {
-                            let pos = unsafe {
-                                SendMessageW(sb, SBM_GETPOS_MSG, WPARAM(0), LPARAM(0)).0 as i32
-                            };
-                            apply_theme_scroll(state, hwnd, pos);
-                        }
-                    }
-                    _ => {}
-                }
+            // 主题页滚动：自绘滚动条拖动 / 点击空白 / 滚轮
+            WM_SETTINGS_CAPTHEME_SCROLL => {
+                apply_capsule_theme_scroll(state, hwnd, wparam.0 as i32);
+                LRESULT(0)
+            }
+            WM_SETTINGS_THEME_SCROLL => {
+                apply_theme_scroll(state, hwnd, wparam.0 as i32);
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
@@ -7979,7 +8666,25 @@ fn settings_wndproc_impl(
                     let _ = SetTextColor(hdc, color);
                     return LRESULT(cached_brush("set_side", set_side_bg()).0 as isize);
                 }
-                if same(IDC_CONN_LBL_ADDR_HINT) || same(IDC_CARDS_HINT_RIGHT) {
+                // 关于页 hero 里的文字：底色跟着浅青 hero 走，不能铺白
+                if same(IDC_ABOUT_NAME) || same(IDC_ABOUT_AUTHOR) {
+                    let _ = SetTextColor(
+                        hdc,
+                        if same(IDC_ABOUT_NAME) {
+                            set_text()
+                        } else {
+                            set_text2()
+                        },
+                    );
+                    return LRESULT(
+                        cached_brush("set_about_hero", settings_rgb(0xF1, 0xF8, 0xF6)).0 as isize,
+                    );
+                }
+                if same(IDC_CONN_LBL_ADDR_HINT)
+                    || same(IDC_CARDS_HINT_RIGHT)
+                    || same(IDC_SCREEN_LBL_MODEL)
+                    || same(IDC_SCREEN_ITEMS_HINT)
+                {
                     let _ = SetTextColor(hdc, set_hint_light());
                     return LRESULT(cached_brush("set_card", set_card_bg()).0 as isize);
                 }
@@ -7987,8 +8692,10 @@ fn settings_wndproc_impl(
                     || same(IDC_CONN_LBL_TOKEN)
                     || same(IDC_CAP_LBL_OPACITY)
                     || same(IDC_CAP_LBL_ORIENT)
-                    || same(IDC_CAP_LBL_STYLE);
-                let is_link = same(IDC_ABOUT_BLOG) || same(IDC_ABOUT_UPDATE);
+                    || same(IDC_CAP_LBL_STYLE)
+                    || same(IDC_ABOUT_AUTHOR);
+                let is_link =
+                    same(IDC_ABOUT_BLOG) || same(IDC_ABOUT_SITE_LINK) || same(IDC_ABOUT_UPDATE);
                 let is_hint = same(IDC_SEC_CONN)
                     || same(IDC_SEC_CARDS)
                     || same(IDC_CONN_LBL_UI)
@@ -8004,7 +8711,8 @@ fn settings_wndproc_impl(
                     || same(IDC_ABOUT_LBL_UPDATE)
                     || same(IDC_ABOUT_LBL_POSITION)
                     || same(IDC_ABOUT_LBL_BLOG)
-                    || same(IDC_ABOUT_LBL_QQ);
+                    || same(IDC_ABOUT_LBL_QQ)
+                    || same(IDC_SCREEN_LBL_SUPPORT_HEAD);
                 let _ = SetTextColor(
                     hdc,
                     if is_link {
@@ -8055,20 +8763,98 @@ fn settings_wndproc_impl(
                     return LRESULT(1);
                 }
 
-                // ---- 服务器卡片右上角连接状态：圆点 + 小字 ----
-                if id == IDC_CONN_STATUS {
+                // ---- 关于页：版本药丸 / hero 竖分隔线 ----
+                if id == IDC_ABOUT_VERSION {
+                    let mut buf = [0u16; 64];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    let text = String::from_utf16_lossy(&buf[..n]);
+                    draw_about_pill(dis.hdc, rc, &text, state.label_font);
+                    return LRESULT(1);
+                }
+                if id == IDC_ABOUT_META_SEP || id == IDC_ABOUT_BLOG_SEP {
+                    let _ = FillRect(
+                        dis.hdc,
+                        &rc,
+                        cached_brush("set_about_hero", settings_rgb(0xF1, 0xF8, 0xF6)),
+                    );
+                    let _ = FillRect(
+                        dis.hdc,
+                        &rc,
+                        cached_brush("set_about_meta_sep", settings_rgb(0xD8, 0xDE, 0xE5)),
+                    );
+                    return LRESULT(1);
+                }
+
+                // ---- 关于页：2×2 卡片小标题（图标 + 文字）----
+                if id == IDC_ABOUT_LBL_UPDATE {
+                    draw_about_label(dis.hdc, rc, "更新状态", 0, state.label_font);
+                    return LRESULT(1);
+                }
+                if id == IDC_ABOUT_LBL_POSITION {
+                    draw_about_label(dis.hdc, rc, "产品定位", 1, state.label_font);
+                    return LRESULT(1);
+                }
+                if id == IDC_ABOUT_LBL_BLOG {
+                    draw_about_label(dis.hdc, rc, "官方网站", 2, state.label_font);
+                    return LRESULT(1);
+                }
+                if id == IDC_ABOUT_LBL_QQ {
+                    draw_about_label(dis.hdc, rc, "问题反馈", 3, state.label_font);
+                    return LRESULT(1);
+                }
+
+                // ---- 关于页：更新状态 / 博客 / 问题反馈 ----
+                if id == IDC_ABOUT_UPDATE {
+                    let mut buf = [0u16; 160];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    let text = String::from_utf16_lossy(&buf[..n]);
+                    draw_about_update(dis.hdc, rc, &text, state.settings_font, state.label_font);
+                    return LRESULT(1);
+                }
+                if id == IDC_ABOUT_BLOG {
+                    let mut buf = [0u16; 160];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    let text = String::from_utf16_lossy(&buf[..n]);
+                    draw_about_blog(dis.hdc, rc, &text, state.settings_font);
+                    return LRESULT(1);
+                }
+                if id == IDC_ABOUT_SITE_LINK {
+                    let mut buf = [0u16; 160];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    let text = String::from_utf16_lossy(&buf[..n]);
+                    draw_about_hero_link(dis.hdc, rc, "博客", &text, state.settings_font);
+                    return LRESULT(1);
+                }
+                if id == IDC_ABOUT_QQ {
+                    let mut buf = [0u16; 160];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    let text = String::from_utf16_lossy(&buf[..n]);
+                    draw_about_qq(dis.hdc, rc, &text, state.settings_font);
+                    let copied = state
+                        .about_copied_until
+                        .map_or(false, |t| Instant::now() < t);
+                    if copied {
+                        draw_about_copied(dis.hdc, rc, state.settings_font);
+                    }
+                    return LRESULT(1);
+                }
+
+                // ---- 服务器 / 小屏卡片右上角状态：圆点 + 小字 ----
+                if id == IDC_CONN_STATUS || id == IDC_SCREEN_STATUS {
                     let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
-                    let mut buf = [0u16; 16];
+                    let mut buf = [0u16; 64];
                     let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
                     let text = String::from_utf16_lossy(&buf[..n]);
                     let (dot_key, dot, txt) = match text.as_str() {
-                        "已连接" => ("set_dot_ok", set_ok(), set_teal()),
-                        "令牌错误" => (
+                        "已连接" | "由 NAS 端驱动（本机不占用设备）" | "连接成功" => {
+                            ("set_dot_ok", set_ok(), set_teal())
+                        }
+                        "令牌错误" | "未连接（请检查 USB）" | "连接失败" => (
                             "set_dot_bad",
                             settings_rgb(0xD9, 0x4A, 0x4A),
                             settings_rgb(0xC0, 0x39, 0x39),
                         ),
-                        "重连中" => {
+                        "重连中" | "已启用（等待小屏）" => {
                             ("set_dot_warn", settings_rgb(0xD9, 0x9A, 0x2B), set_text2())
                         }
                         _ => ("set_dot_idle", settings_rgb(0xB6, 0xBD, 0xC7), set_hint()),
@@ -8108,7 +8894,7 @@ fn settings_wndproc_impl(
                     return LRESULT(1);
                 }
 
-                // ---- 面板顺序信息条：浅青底 + ⓘ + 说明 ----
+                // ---- 信息条：浅青底 + ⓘ + 说明 ----
                 if id == IDC_CARDS_HINT {
                     let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
                     let old_brush = SelectObject(
@@ -8149,12 +8935,59 @@ fn settings_wndproc_impl(
                     return LRESULT(1);
                 }
 
+                // ---- 支持的小屏：浅主色药丸 + 绿点 + 名称 / 分辨率 ----
+                if id == IDC_SCREEN_LBL_SUPPORT {
+                    let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
+                    let old_brush = SelectObject(
+                        dis.hdc,
+                        HGDIOBJ(cached_brush("set_support_bg", set_accent_soft()).0),
+                    );
+                    let old_pen = SelectObject(
+                        dis.hdc,
+                        HGDIOBJ(cached_pen("set_support_line", set_btn_primary_line()).0),
+                    );
+                    let _ = RoundRect(dis.hdc, rc.left, rc.top, rc.right, rc.bottom, 16, 16);
+                    let _ = SelectObject(dis.hdc, old_brush);
+                    let _ = SelectObject(dis.hdc, old_pen);
+                    let cy = (rc.top + rc.bottom) / 2;
+                    let old_brush =
+                        SelectObject(dis.hdc, HGDIOBJ(cached_brush("set_ok", set_ok()).0));
+                    let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
+                    let _ = Ellipse(dis.hdc, rc.left + 10, cy - 3, rc.left + 17, cy + 4);
+                    let _ = SelectObject(dis.hdc, old_brush);
+                    let _ = SelectObject(dis.hdc, old_pen);
+                    if !state.label_font.is_invalid() {
+                        let _ = SelectObject(dis.hdc, HGDIOBJ(state.label_font.0));
+                    }
+                    let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                    let fmt = DRAW_TEXT_FORMAT(
+                        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
+                    );
+                    let mut name: Vec<u16> = "图灵智显 3.5 英寸".encode_utf16().collect();
+                    let mut size = SIZE::default();
+                    let _ = GetTextExtentPoint32W(dis.hdc, &name, &mut size);
+                    let mut trc = RECT {
+                        left: rc.left + 23,
+                        top: rc.top,
+                        right: rc.left + 23 + size.cx + 2,
+                        bottom: rc.bottom,
+                    };
+                    let _ = SetTextColor(dis.hdc, set_teal());
+                    let _ = DrawTextW(dis.hdc, &mut name, &mut trc, fmt);
+                    let mut res: Vec<u16> = "320×480".encode_utf16().collect();
+                    let mut trc2 = RECT {
+                        left: rc.left + 23 + size.cx + 8,
+                        top: rc.top,
+                        right: rc.right - 10,
+                        bottom: rc.bottom,
+                    };
+                    let _ = SetTextColor(dis.hdc, settings_rgb(0x5E, 0x8C, 0x86));
+                    let _ = DrawTextW(dis.hdc, &mut res, &mut trc2, fmt);
+                    return LRESULT(1);
+                }
+
                 // ---- 1px 分隔线（SS_OWNERDRAW 静态控件）----
-                if id == IDC_HEAD_SEP
-                    || id == IDC_CONN_SEP
-                    || id == IDC_SCREEN_SEP
-                    || id == IDC_SCREEN_SEP2
-                {
+                if id == IDC_HEAD_SEP {
                     let _ = FillRect(dis.hdc, &rc, cached_brush("set_line", set_line()));
                     return LRESULT(1);
                 }
@@ -8285,23 +9118,6 @@ fn settings_wndproc_impl(
                         DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
                     );
                     let _ = DrawTextW(dis.hdc, &mut text, &mut trc, fmt);
-                    return LRESULT(1);
-                }
-
-                // ---- 显示项目 收起 / 展开箭头 ----
-                if id == IDC_ITEMS_TOGGLE {
-                    let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
-                    if HOT_BTN.load(Ordering::Relaxed) == id {
-                        let old_brush = SelectObject(
-                            dis.hdc,
-                            HGDIOBJ(cached_brush("set_hover_soft", set_hover_soft()).0),
-                        );
-                        let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
-                        let _ = RoundRect(dis.hdc, rc.left, rc.top, rc.right, rc.bottom, 10, 10);
-                        let _ = SelectObject(dis.hdc, old_brush);
-                        let _ = SelectObject(dis.hdc, old_pen);
-                    }
-                    draw_chevron(dis.hdc, rc, state.settings_items_collapsed);
                     return LRESULT(1);
                 }
 
@@ -8603,6 +9419,14 @@ fn settings_wndproc_impl(
                 let id = (wparam.0 as u32) & 0xFFFF;
                 let code = ((wparam.0 as u32) >> 16) & 0xFFFF;
 
+                // 地址或令牌改过，上次测试结果不再成立，状态回到实时连接
+                if code == EN_CHANGE_CODE
+                    && (id as usize == IDC_ADDR_EDIT || id as usize == IDC_TOKEN_EDIT)
+                    && state.conn_test_status.take().is_some()
+                {
+                    settings_update_conn_status(hwnd, state);
+                }
+
                 // 自绘控件：BS_OWNERDRAW 不会自动切换选中态，这里先按控件类型维护状态；
                 // 开关 / 分段点一下立即写盘生效，不再等「确定」
                 if code == BN_CLICKED_CODE {
@@ -8641,13 +9465,6 @@ fn settings_wndproc_impl(
                     return LRESULT(0);
                 }
 
-                // 小屏页「显示项目」收起 / 展开
-                if code == BN_CLICKED_CODE && id as usize == IDC_ITEMS_TOGGLE {
-                    state.settings_items_collapsed = !state.settings_items_collapsed;
-                    settings_apply_items_collapsed(hwnd, state.settings_items_collapsed, true);
-                    return LRESULT(0);
-                }
-
                 // 标签页：只显示被点中的那一页，其余页整组隐藏
                 if (IDC_TAB_BASE..IDC_TAB_BASE + TAB_LABELS.len()).contains(&(id as usize))
                     && code == BN_CLICKED_CODE
@@ -8657,7 +9474,6 @@ fn settings_wndproc_impl(
                     settings_hide_hint(state, hwnd);
                     settings_show_page(hwnd, page);
                     settings_apply_page_header(hwnd, page);
-                    settings_apply_items_collapsed(hwnd, state.settings_items_collapsed, page == 3);
                     settings_update_screen_status(hwnd, &state.config.screen);
                     settings_refresh_screen_buttons(hwnd, &state.config.screen);
                     // 自绘标签按新选中项重画
@@ -8690,9 +9506,16 @@ fn settings_wndproc_impl(
                     return LRESULT(0);
                 }
 
-                // 关于页：点博客地址用默认浏览器打开
-                if code == BN_CLICKED_CODE && id as usize == IDC_ABOUT_BLOG {
-                    let url: Vec<u16> = ABOUT_BLOG_URL.encode_utf16().chain(Some(0)).collect();
+                // 关于页：点官网地址（hero 行或卡片）用默认浏览器打开
+                if code == BN_CLICKED_CODE
+                    && (id as usize == IDC_ABOUT_BLOG || id as usize == IDC_ABOUT_SITE_LINK)
+                {
+                    let link = if id as usize == IDC_ABOUT_BLOG {
+                        ABOUT_WEBSITE_URL
+                    } else {
+                        ABOUT_BLOG_URL
+                    };
+                    let url: Vec<u16> = link.encode_utf16().chain(Some(0)).collect();
                     let _ = ShellExecuteW(
                         hwnd,
                         pcwstr("open"),
@@ -8701,6 +9524,19 @@ fn settings_wndproc_impl(
                         PCWSTR::null(),
                         SW_SHOWNORMAL,
                     );
+                    return LRESULT(0);
+                }
+
+                // 关于页：点「问题反馈」复制群号，并短暂显示「已复制」
+                if code == BN_CLICKED_CODE && id as usize == IDC_ABOUT_QQ {
+                    copy_about_qq(hwnd);
+                    state.about_copied_until = Some(
+                        Instant::now() + std::time::Duration::from_millis(ABOUT_COPIED_MS as u64),
+                    );
+                    let _ = SetTimer(hwnd, IDT_ABOUT_COPIED, ABOUT_COPIED_MS, None);
+                    if let Ok(btn) = GetDlgItem(hwnd, IDC_ABOUT_QQ as i32) {
+                        let _ = InvalidateRect(btn, None, TRUE);
+                    }
                     return LRESULT(0);
                 }
 
@@ -8898,22 +9734,23 @@ fn settings_wndproc_impl(
                     let token_text = get_dlg_text(hwnd, IDC_TOKEN_EDIT as i32);
                     let mut nas = state.config.nas.clone();
                     if !nas.set_addr(&text) {
-                        set_dlg_text(hwnd, IDC_TEST_RESULT as i32, "地址格式无效");
+                        // 测试状态只走右上角徽章，不再写字段下方的静态文本
+                        state.conn_test_status = Some("连接失败");
+                        settings_update_conn_status(hwnd, state);
                     } else {
-                        set_dlg_text(hwnd, IDC_TEST_RESULT as i32, "测试中…");
+                        state.conn_test_status = Some("连接中");
+                        settings_update_conn_status(hwnd, state);
                         let token = token_text.trim().to_string();
                         let hwnd_isize = hwnd.0 as isize;
                         std::thread::spawn(move || {
-                            let msg: &'static str = match test_ws(&nas.addr(), &token) {
-                                Ok(()) => "连接成功",
-                                Err(e) => Box::leak(e.into_boxed_str()),
-                            };
-                            if let Ok(ctl) =
-                                GetDlgItem(HWND(hwnd_isize as *mut _), IDC_TEST_RESULT as i32)
-                            {
-                                let wide: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
-                                let _ = SetWindowTextW(ctl, PCWSTR(wide.as_ptr()));
-                            }
+                            let ok = test_ws(&nas.addr(), &token).is_ok();
+                            let win = HWND(hwnd_isize as *mut _);
+                            let _ = PostMessageW(
+                                win,
+                                WM_SETTINGS_TEST_DONE,
+                                WPARAM(ok as usize),
+                                LPARAM(0),
+                            );
                         });
                     }
                 }

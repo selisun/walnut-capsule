@@ -153,10 +153,11 @@ impl Theme {
 }
 
 /// 内置主题（随 exe 编译，不依赖安装目录）。
-const BUILTIN_JSON: [&str; 3] = [
+const BUILTIN_JSON: [&str; 4] = [
     include_str!("themes/warm-sand.json"),
     include_str!("themes/pine.json"),
-    include_str!("themes/mist-blue.json"),
+    include_str!("themes/cherry-pink.json"),
+    include_str!("themes/aurora.json"),
 ];
 
 /// 用户主题目录：`%APPDATA%\hetao-capsule\themes`。
@@ -742,18 +743,21 @@ mod tests {
         let sand = parse(include_str!("themes/warm-sand.json"));
         assert!(vivid(sand.colors.tx), "tx 被压暗：{:?}", sand.colors.tx);
         assert!(vivid(sand.colors.rx), "rx 被压暗：{:?}", sand.colors.rx);
-        let blue = parse(include_str!("themes/mist-blue.json"));
+        let pink = parse(include_str!("themes/cherry-pink.json"));
         assert!(
-            vivid(blue.colors.warn),
+            vivid(pink.colors.warn),
             "warn 被压暗：{:?}",
-            blue.colors.warn
+            pink.colors.warn
         );
         assert!(
-            vivid(blue.colors.danger),
+            vivid(pink.colors.danger),
             "danger 被压暗：{:?}",
-            blue.colors.danger
+            pink.colors.danger
         );
-        assert!(vivid(blue.colors.accent), "accent 被压暗");
+        assert!(vivid(pink.colors.accent), "accent 被压暗");
+        let aurora = parse(include_str!("themes/aurora.json"));
+        assert!(vivid(aurora.colors.accent), "accent 被压暗");
+        assert!(vivid(aurora.colors.rx), "rx 被压暗");
     }
 
     #[test]

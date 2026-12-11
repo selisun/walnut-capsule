@@ -159,7 +159,10 @@ impl CapsuleView {
             };
             self.render_rings_v(px, frame, font, bx, bar_y);
         } else if !frame.pinned {
-            if self.bar.is_none() {
+            // 圆角条按当前主题着色缓存；调色板版本变了必须重建，
+            // 否则切换主题后顶栏还留着旧底色（面板已换、顶栏没换）。
+            let gen = pal::generation();
+            if self.bar.is_none() || self.bar_gen != gen {
                 let mut bpm = Pixmap::new(PANEL_W, CAPSULE_H).unwrap();
                 fill_round(
                     &mut bpm,
@@ -171,6 +174,7 @@ impl CapsuleView {
                     BG,
                 );
                 self.bar = Some(bpm);
+                self.bar_gen = gen;
             }
             blit_rows(
                 px,
