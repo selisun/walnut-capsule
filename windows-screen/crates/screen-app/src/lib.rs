@@ -9,6 +9,7 @@ pub mod config;
 pub mod device_cmd;
 pub mod dirty;
 pub mod logging;
+pub mod nas;
 pub mod orientation;
 pub mod pattern;
 pub mod runtime;

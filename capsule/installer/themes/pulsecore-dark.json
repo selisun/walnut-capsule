@@ -31,7 +31,9 @@
       "portrait-intel-amd": "pc-p-intel-amd.png",
       "portrait-intel-nvidia": "pc-p-intel-nvidia.png",
       "landscape-intel-intel": "pc-l-intel-intel.png",
-      "portrait-intel-intel": "pc-p-intel-intel.png"
+      "portrait-intel-intel": "pc-p-intel-intel.png",
+      "landscape-arm": "pc-l-arm.png",
+      "portrait-arm": "pc-p-arm.png"
     },
     "fit": "cover",
     "anchor": "center",
@@ -48,7 +50,9 @@
     { "path": "pc-p-intel-amd.png", "kind": "image", "sha256": "5ce27c5d64f68307ea8e6da98cff2de5d24a73a44627b3f830d3f6ce2b020fc8" },
     { "path": "pc-p-intel-nvidia.png", "kind": "image", "sha256": "5a51ce427e51cd41a5b41bc0f3dfa1cb4f1d028449bf3c634e79563a0dada14d" },
     { "path": "pc-l-intel-intel.png", "kind": "image", "sha256": "d8586a6b9db94aa085565bcc2938c97ae3c5e42b6f41fff49f92d6d607b66f49" },
-    { "path": "pc-p-intel-intel.png", "kind": "image", "sha256": "af8c81ff9949d1c5f1b23dfeda73aa3e7c407b17564075b89ada3ab7fc3cdb0d" }
+    { "path": "pc-p-intel-intel.png", "kind": "image", "sha256": "af8c81ff9949d1c5f1b23dfeda73aa3e7c407b17564075b89ada3ab7fc3cdb0d" },
+    { "path": "pc-l-arm.png", "kind": "image", "sha256": "e9f49b031cd892425fa6af9f1709cc63340438dec1e0fffee9585b611fc8f6e1" },
+    { "path": "pc-p-arm.png", "kind": "image", "sha256": "c1ab5a9184d144788220a6e998ae291c6e107121eb9f9f986597f35424cd765f" }
   ],
   "components": {
     "visible": ["cpu", "memory", "gpu", "network", "disk"],

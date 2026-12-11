@@ -78,12 +78,6 @@ const BIG_HEADER_H: f32 = 40.0;
 const BIG_INNER_W: f32 = BIG_W as f32 - BIG_PAD * 2.0;
 /// 四块图表卡：高度按面板剩余空间均分（上下 24 边距 + 40 标题行 + 3 个 14 间距之后平分）
 const BIG_BLOCK_GAP: f32 = 14.0;
-/// 超大卡片底面：不透明（小面板的 BG 带 242 的透明感，大面积看得出背后窗口的文字）
-const BIG_BG: (u8, u8, u8, u8) = (246, 248, 251, 255);
-/// 大卡内每块图表各自一张卡片底（不透明）
-const BIG_CARD_BG: (u8, u8, u8, u8) = (255, 255, 255, 255);
-/// 大卡右栏统计卡的底色：比卡片底稍灰一层，用来分组（与网络卡右栏一致）
-const BIG_SUB_BG: (u8, u8, u8, u8) = (244, 247, 251, 255);
 /// 大卡内卡片的内边距
 const BIG_CARD_PAD: f32 = 14.0;
 
@@ -147,29 +141,20 @@ const GAUGE_CAP_FS: f32 = 10.0;
 /// 抬 2px 让两者视觉同心。
 const NOTE_LIFT: f32 = 2.0;
 
+/// 调色板常量与主题映射都在 `ui::palette`：绘制代码仍按浅色基色写，
+/// 落笔前由 `pal::map` 换成当前主题色。子模块通过 `use super::*` 继续拿到这些名字。
+use crate::ui::palette::{
+    self as pal, ACCENT, BG, BIG_BG, BIG_CARD_BG, BIG_SUB_BG, CARD_BG, CARD_LINE, DL_PURPLE, FG,
+    FG_DIM, LEVEL_GREEN, LEVEL_RED, READ_BLUE, TRACK, TX_LINE, WARN,
+};
+
 fn color(r: u8, g: u8, b: u8, a: u8) -> Color {
-    Color::from_rgba8(r, g, b, a)
+    let c = pal::map((r, g, b, a));
+    Color::from_rgba8(c.0, c.1, c.2, c.3)
 }
 
 /// RGBA 字节颜色（本模块调色板常量统一使用该元组类型）。
 type Rgba = (u8, u8, u8, u8);
-
-// 白色主题
-const BG: (u8, u8, u8, u8) = (246, 248, 251, 242);
-const CARD_BG: (u8, u8, u8, u8) = (255, 255, 255, 250);
-const CARD_LINE: (u8, u8, u8, u8) = (224, 228, 235, 255);
-const FG: (u8, u8, u8, u8) = (30, 34, 42, 255);
-const FG_DIM: (u8, u8, u8, u8) = (128, 135, 148, 255);
-const ACCENT: (u8, u8, u8, u8) = (30, 144, 255, 255);
-/// 硬盘读取标记 R 的正蓝色（比 ACCENT 更饱和，小字号下辨识度高）。
-const READ_BLUE: (u8, u8, u8, u8) = (0, 102, 255, 255);
-const WARN: (u8, u8, u8, u8) = (232, 120, 30, 255);
-const LEVEL_GREEN: (u8, u8, u8, u8) = (38, 168, 92, 255);
-const LEVEL_RED: (u8, u8, u8, u8) = (224, 72, 60, 255);
-/// 网络下行标记 DL 的紫色（上行 UL 复用 TX_LINE 橙）。
-const DL_PURPLE: (u8, u8, u8, u8) = (147, 51, 234, 255);
-const TRACK: (u8, u8, u8, u8) = (226, 230, 237, 255);
-const TX_LINE: (u8, u8, u8, u8) = (240, 130, 60, 255);
 
 /// 暗色主题下文字统一走中性色（随后由 apply_dark 提成纯白），亮色主题下保留语义色。
 /// 环内/卡片里的数值本来靠颜色表达分级，但产品口径是"暗色下所有文字都是白的"，
@@ -585,8 +570,9 @@ fn ratio_of(used: Option<u64>, total: Option<u64>) -> Option<f32> {
 /// 卡片 1px 描边（亮色主题下的一条细线；暗色主题由 apply_dark 反相）。
 fn stroke_card(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32) {
     let line = rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 10.0);
+    let c = pal::map(CARD_LINE);
     let mut paint = Paint::default();
-    paint.set_color_rgba8(CARD_LINE.0, CARD_LINE.1, CARD_LINE.2, CARD_LINE.3);
+    paint.set_color_rgba8(c.0, c.1, c.2, c.3);
     paint.anti_alias = true;
     let stroke = Stroke {
         width: 1.0,
@@ -767,6 +753,7 @@ fn draw_ring(
     c: (u8, u8, u8, u8),
 ) {
     let mut stroke = |path: &Path, col: (u8, u8, u8, u8), width: f32| {
+        let col = pal::map(col);
         let mut paint = Paint::default();
         paint.set_color_rgba8(col.0, col.1, col.2, col.3);
         paint.anti_alias = true;
@@ -805,6 +792,7 @@ fn draw_ring_split(
     lower_c: (u8, u8, u8, u8),
 ) {
     let mut stroke = |path: &Path, col: (u8, u8, u8, u8), width: f32| {
+        let col = pal::map(col);
         let mut paint = Paint::default();
         paint.set_color_rgba8(col.0, col.1, col.2, col.3);
         paint.anti_alias = true;
@@ -962,6 +950,7 @@ fn draw_chart(
         (1.4f32, 1.0f32)
     };
     for (comp, c, width) in [(1usize, c1, w_main), (2, c2, w_sub)] {
+        let c = pal::map(c);
         // 下方面积填充（仅亮色；暗色下低 alpha 彩色会映射成泥灰，见函数头说明）+ 上方折线
         let mut pb_fill = PathBuilder::new();
         let mut pb_line = PathBuilder::new();
@@ -1102,6 +1091,7 @@ fn conn_badge(conn: &ConnStatus, dark: bool) -> (String, Color, (u8, u8, u8, u8)
 
 /// 状态灯：实心圆点。
 fn fill_dot(px: &mut Pixmap, cx: f32, cy: f32, r: f32, c: (u8, u8, u8, u8)) {
+    let c = pal::map(c);
     let mut pb = PathBuilder::new();
     pb.push_circle(cx, cy, r);
     if let Some(path) = pb.finish() {
@@ -1485,6 +1475,7 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
 /// 抗锯齿圆角矩形填充（半透明/磨砂路径用）。
 fn fill_round(px: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: (u8, u8, u8, u8)) {
     let path = rounded_rect(x, y, w, h, r);
+    let c = pal::map(c);
     let mut paint = Paint::default();
     paint.set_color_rgba8(c.0, c.1, c.2, c.3);
     paint.anti_alias = true;
@@ -1513,6 +1504,7 @@ fn fill_round_opaque(
     r: f32,
     c: (u8, u8, u8, u8),
 ) {
+    let c = pal::map(c);
     if c.3 != 255 {
         fill_round(px, x, y, w, h, r, c);
         return;

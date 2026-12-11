@@ -57,6 +57,10 @@ pub fn variant_key(cpu: CpuBrand, gpu: GpuBrand) -> String {
 ///
 /// 两个厂商都缺失时返回 `None`，调用方应保留原有底图（如本机探测结果）。
 pub fn variant_key_from_vendors(cpu: Option<&str>, gpu: Option<&str>) -> Option<String> {
+    // ARM 平台一律用 ARM 专用底图（不再按 CPU/GPU 厂商拼键）
+    if cpu.map(|v| v.trim().eq_ignore_ascii_case("arm")) == Some(true) {
+        return Some("arm".to_string());
+    }
     let cpu = vendor_brand(cpu)?;
     let gpu = match gpu.and_then(gpu_vendor_brand) {
         Some(gpu) => gpu,
@@ -247,6 +251,15 @@ mod tests {
         // CPU 未知 → 不猜，交回调用方保留原底图
         assert_eq!(variant_key_from_vendors(None, Some("nvidia")), None);
         assert_eq!(variant_key_from_vendors(Some("  "), Some("nvidia")), None);
+        // ARM 平台一律用 ARM 专用底图，不再拼 {cpu}-{gpu}
+        assert_eq!(
+            variant_key_from_vendors(Some("arm"), None).as_deref(),
+            Some("arm")
+        );
+        assert_eq!(
+            variant_key_from_vendors(Some("ARM"), Some("nvidia")).as_deref(),
+            Some("arm")
+        );
     }
 
     #[test]

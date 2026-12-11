@@ -299,6 +299,57 @@ pub enum OverlayMetric {
     DiskRead,
     DiskWrite,
     Host,
+    /// 电脑本机（双显主题左列）
+    PcCpu,
+    PcGpu,
+    PcGpuTemp,
+    PcMemory,
+    /// 本地时间（HH:MM）；取不到时留空
+    Clock,
+    /// NAS 连接状态：在线 / 离线（离线时可用 `color_offline` 换色）
+    Status,
+}
+
+/// 底图上要补画的图形：环形表盘进度弧 / 进度条填充。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShapeKind {
+    Ring,
+    Bar,
+}
+
+/// 一个进度图形。进度取自 `metric` 的百分比（0–100）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayShape {
+    pub kind: ShapeKind,
+    pub metric: OverlayMetric,
+    /// 未填时用主题 `palette.accent`。
+    #[serde(default)]
+    pub color: Option<Color>,
+    // 进度条矩形
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default)]
+    pub w: f32,
+    #[serde(default)]
+    pub h: f32,
+    // 环形参数：0° 指向正右方，顺时针增加
+    #[serde(default)]
+    pub cx: f32,
+    #[serde(default)]
+    pub cy: f32,
+    /// 外半径；内半径 = radius - thickness
+    #[serde(default)]
+    pub radius: f32,
+    #[serde(default)]
+    pub thickness: f32,
+    #[serde(default)]
+    pub start_deg: f32,
+    #[serde(default)]
+    pub sweep_deg: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -326,6 +377,9 @@ pub struct OverlaySlot {
     /// 未填时用主题 `palette.text`。
     #[serde(default)]
     pub color: Option<Color>,
+    /// `status` 槽在离线时使用的颜色；未填则沿用 `color`。
+    #[serde(default)]
+    pub color_offline: Option<Color>,
     /// 数值后缀（底图没画单位时用）。
     #[serde(default)]
     pub suffix: Option<String>,
@@ -371,6 +425,12 @@ pub struct Overlay {
     /// 官方皮肤横竖两套版式的数值位置不同，用这个字段在同一个主题里分别声明。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variants: BTreeMap<String, Vec<OverlaySlot>>,
+    /// 需要补画的进度图形（环形弧 / 进度条）；底图只画了空轨道时使用。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<OverlayShape>,
+    /// 按方向覆盖图形，规则同 `variants`。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shape_variants: BTreeMap<String, Vec<OverlayShape>>,
 }
 
 /// `theme.json` 的根结构。Schema v1 草案（见 `05`）。

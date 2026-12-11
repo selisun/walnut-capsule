@@ -1,4 +1,5 @@
 # 与现有客户端一致：本机无 MinGW gcc / MSVC link.exe，
 # 使用 Rust 自带 rust-lld + self-contained 链接 windows-gnu 目标。
-[build]
+# 仅限 Windows 目标：Linux（NAS）必须用系统 gcc + glibc 链接。
+[target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "linker=rust-lld", "-C", "link-self-contained=yes"]

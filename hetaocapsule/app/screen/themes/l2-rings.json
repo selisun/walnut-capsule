@@ -1,0 +1,93 @@
+{
+  "schema": "hetao.theme/1",
+  "id": "l2-rings",
+  "name": "月轮（新拟态）",
+  "author": "pulsecore-art",
+  "version": "1.0.0",
+  "palette": {
+    "bg": "#e0e5ec",
+    "card": "#00000000",
+    "text": "#4a5568",
+    "dim": "#8b97a8",
+    "accent": "#667eea",
+    "warn": "#B26A00",
+    "danger": "#C62828"
+  },
+  "typography": {
+    "family": "Microsoft YaHei",
+    "base_px": 18,
+    "scale": 1.0,
+    "weights": { "title": 600, "value": 700 }
+  },
+  "background": {
+    "image": "l2-rings-320x480.png",
+    "variants": {
+      "landscape-unknown-unknown": "l2-rings-480x320.png",
+      "portrait-unknown-unknown": "l2-rings-320x480.png"
+    },
+    "fit": "cover",
+    "anchor": "center",
+    "dim": 0.0,
+    "fallback_color": "#e0e5ec"
+  },
+  "resources": [
+    {
+      "path": "l2-rings-320x480.png",
+      "kind": "image",
+      "sha256": "6a3f9e1d57333f147aefd84e6a91b15783e845a0980d203eeff1e92d81c64c75"
+    },
+    {
+      "path": "l2-rings-480x320.png",
+      "kind": "image",
+      "sha256": "c928af39c8134190cf4bd337b2363212c5c3d62027fdd495060cb33ac11077e7"
+    }
+  ],
+  "components": {
+    "visible": ["cpu", "memory", "gpu", "network", "disk"],
+    "styles": {}
+  },
+  "layout": { "template": "auto" },
+  "render": "legacy-overlay",
+  "overlay": {
+    "variants": {
+      "portrait": [
+        { "metric": "status", "x": 262, "y": 13, "w": 46, "size": 9, "align": "center", "color": "#2fa36b", "color_offline": "#C62828" },
+        { "metric": "pc_cpu", "x": 40, "y": 105, "w": 86, "size": 30, "align": "center", "color": "#5a67d8", "suffix": "%" },
+        { "metric": "cpu", "x": 194, "y": 105, "w": 86, "size": 30, "align": "center", "color": "#2c8c86", "suffix": "%" },
+        { "metric": "cpu_temp", "x": 187, "y": 204, "w": 100, "size": 9, "align": "center", "color": "#8b97a8", "suffix": "°C" },
+        { "metric": "pc_gpu", "x": 55, "y": 275.5, "w": 68, "size": 22, "align": "center", "color": "#5a67d8", "suffix": "%" },
+        { "metric": "pc_memory", "x": 55, "y": 370.5, "w": 68, "size": 22, "align": "center", "color": "#5a67d8", "suffix": "%" },
+        { "metric": "gpu", "x": 197, "y": 275.5, "w": 68, "size": 22, "align": "center", "color": "#2c8c86", "suffix": "%" },
+        { "metric": "memory", "x": 197, "y": 370.5, "w": 68, "size": 22, "align": "center", "color": "#2c8c86", "suffix": "%" }
+      ],
+      "landscape": [
+        { "metric": "status", "x": 420, "y": 14, "w": 46, "size": 9, "align": "center", "color": "#2fa36b", "color_offline": "#C62828" },
+        { "metric": "pc_cpu", "x": 121, "y": 104, "w": 82, "size": 30, "align": "center", "color": "#5a67d8", "suffix": "%" },
+        { "metric": "cpu", "x": 277, "y": 104, "w": 82, "size": 30, "align": "center", "color": "#2c8c86", "suffix": "%" },
+        { "metric": "cpu_temp", "x": 268, "y": 199, "w": 100, "size": 9, "align": "center", "color": "#8b97a8", "suffix": "°C" },
+        { "metric": "pc_gpu", "x": 43, "y": 259, "w": 64, "size": 21, "align": "center", "color": "#5a67d8", "suffix": "%" },
+        { "metric": "pc_memory", "x": 153, "y": 259, "w": 64, "size": 21, "align": "center", "color": "#5a67d8", "suffix": "%" },
+        { "metric": "gpu", "x": 263, "y": 259, "w": 64, "size": 21, "align": "center", "color": "#2c8c86", "suffix": "%" },
+        { "metric": "memory", "x": 373, "y": 259, "w": 64, "size": 21, "align": "center", "color": "#2c8c86", "suffix": "%" }
+      ]
+    },
+    "shape_variants": {
+      "portrait": [
+        { "kind": "ring", "metric": "pc_cpu", "cx": 83, "cy": 128, "radius": 69.5, "thickness": 17, "start_deg": 220, "sweep_deg": 280, "color": "#667eea" },
+        { "kind": "ring", "metric": "cpu", "cx": 237, "cy": 128, "radius": 69.5, "thickness": 17, "start_deg": 220, "sweep_deg": 280, "color": "#38b2ac" },
+        { "kind": "bar", "metric": "pc_gpu", "x": 63, "y": 308.5, "w": 52, "h": 5, "color": "#667eea" },
+        { "kind": "bar", "metric": "pc_memory", "x": 63, "y": 403.5, "w": 52, "h": 5, "color": "#667eea" },
+        { "kind": "bar", "metric": "gpu", "x": 205, "y": 308.5, "w": 52, "h": 5, "color": "#38b2ac" },
+        { "kind": "bar", "metric": "memory", "x": 205, "y": 403.5, "w": 52, "h": 5, "color": "#38b2ac" }
+      ],
+      "landscape": [
+        { "kind": "ring", "metric": "pc_cpu", "cx": 162, "cy": 126, "radius": 66.5, "thickness": 17, "start_deg": 220, "sweep_deg": 280, "color": "#667eea" },
+        { "kind": "ring", "metric": "cpu", "cx": 318, "cy": 126, "radius": 66.5, "thickness": 17, "start_deg": 220, "sweep_deg": 280, "color": "#38b2ac" },
+        { "kind": "bar", "metric": "pc_gpu", "x": 49, "y": 293, "w": 52, "h": 5, "color": "#667eea" },
+        { "kind": "bar", "metric": "pc_memory", "x": 159, "y": 293, "w": 52, "h": 5, "color": "#667eea" },
+        { "kind": "bar", "metric": "gpu", "x": 269, "y": 293, "w": 52, "h": 5, "color": "#38b2ac" },
+        { "kind": "bar", "metric": "memory", "x": 379, "y": 293, "w": 52, "h": 5, "color": "#38b2ac" }
+      ]
+    }
+  }
+}

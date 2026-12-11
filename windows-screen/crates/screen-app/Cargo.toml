@@ -9,6 +9,10 @@ description = "小屏独立进程入口：配置加载、模块初始化、生�
 name = "hetao-screen"
 path = "src/main.rs"
 
+[[bin]]
+name = "hetao-screen-nas"
+path = "src/bin/hetao-screen-nas.rs"
+
 [dependencies]
 screen-core = { path = "../screen-core" }
 screen-ipc = { path = "../screen-ipc" }

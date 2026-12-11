@@ -1,0 +1,162 @@
+function Draw-RingItem($g, [string]$kind, [float]$x, [float]$y, [float]$w, [float]$h, $cpu, $mem, $gpu) {
+    Draw-Card $g $x $y $w $h
+    $wide = (($w / $h) -ge 1.5)
+    $usage = 0.0; $title = ''; $sub = ''; $temp = $null
+    switch ($kind) {
+        'cpu' {
+            $usage = if ($null -ne $cpu.usage) { [double]$cpu.usage } else { 0 }
+            $title = 'CPU'
+            if ($null -ne $cpu.temp) { $temp = [int]$cpu.temp }
+        }
+        'memory' {
+            $usage = if ($null -ne $mem.usage) { [double]$mem.usage } else { 0 }
+            $title = '内存'
+            if ($null -ne $mem.total) { $sub = (Fmt-GB $mem.total) }
+        }
+        'gpu' {
+            $usage = if ($gpu -and $null -ne $gpu.utilization) { [double]$gpu.utilization } else { 0 }
+            $title = if ($gpu -and $gpu.name) { [string]$gpu.name } else { '显卡' }
+            if ($title.Length -gt 10) { $title = $title.Substring(0, 10) }
+            if ($gpu -and $null -ne $gpu.temp) { $temp = [int]$gpu.temp }
+        }
+    }
+
+    if ($wide) {
+        $r = [Math]::Min(30, [Math]::Floor(($h - 16) / 2))
+        $cx = $x + $w - $r - 14; $cy = $y + $h / 2
+        $head = $title
+        if ($null -ne $temp) { $head = "{0}  {1}°" -f $title, $temp }
+        elseif ($sub) { $head = "{0}  {1}" -f $title, $sub }
+        Draw-Text $g $head $pTitle $brTitle ($x + 12) ($y + 6) ($w - (2 * $r) - 40) 18
+        switch ($kind) {
+            'cpu' {
+                Draw-Text $g '负载 1/5/15' $pTiny $brDim ($x + 12) ($y + 28) ($w - (2 * $r) - 40) 12
+                if ($null -ne $cpu.load1) {
+                    $l = "{0:N2} / {1:N2} / {2:N2}" -f [double]$cpu.load1, [double]$cpu.load5, [double]$cpu.load15
+                    Draw-Text $g $l $pTiny $brText ($x + 12) ($y + 42) ($w - (2 * $r) - 40) 12
+                }
+                if ($null -ne $cpu.load30 -and $h -ge 76) {
+                    Draw-Text $g ("30 分钟 {0:N2}" -f [double]$cpu.load30) $pTiny $brDim ($x + 12) ($y + 56) ($w - (2 * $r) - 40) 12
+                }
+            }
+            'memory' {
+                if ($null -ne $mem.used) { Draw-Text $g ('已用 ' + (Fmt-GB $mem.used)) $pTiny $brDim ($x + 12) ($y + 30) ($w - (2 * $r) - 40) 12 }
+                if ($null -ne $mem.cache) { Draw-Text $g ('缓存 ' + (Fmt-GB $mem.cache)) $pTiny $brDim ($x + 12) ($y + 44) ($w - (2 * $r) - 40) 12 }
+            }
+            'gpu' {
+                Draw-Text $g '使用率' $pTiny $brDim ($x + 12) ($y + 30) ($w - (2 * $r) - 40) 12
+            }
+        }
+    } else {
+        $r = [Math]::Min(34, [Math]::Min(($h - 70) / 2, ($w - 40) / 2))
+        $cx = $x + $w / 2; $cy = $y + $h / 2
+        Draw-Text $g $title $pTitle $brTitle ($x + 12) ($y + 8) ($w - 60) 18
+        if ($null -ne $temp) {
+            Draw-Text $g ("{0}°" -f $temp) $pTemp (TempBrush $temp) ($x + 12) ($y + 8) ($w - 24) 16 "Far"
+        } elseif ($sub) {
+            Draw-Text $g $sub $pLabel $brDim ($x + 12) ($y + 8) ($w - 24) 16 "Far"
+        }
+        $detail = ''
+        switch ($kind) {
+            'cpu' { if ($null -ne $cpu.load1) { $detail = "负载 {0:N2} / {1:N2} / {2:N2}" -f [double]$cpu.load1, [double]$cpu.load5, [double]$cpu.load15 } }
+            'memory' { if ($null -ne $mem.used) { $detail = '已用 ' + (Fmt-GB $mem.used) } }
+            'gpu' { $detail = '使用率' }
+        }
+        if ($detail) { Draw-Text $g $detail $pTiny $brDim ($x + 8) ($y + $h - 20) ($w - 16) 14 "Center" }
+    }
+
+    Draw-Ring $g $cx $cy $r $usage (UsageBrush $usage) 6
+    Draw-Text $g (Fmt-Pct $usage) $pRing $brText ($cx - 26) ($cy - 14) 52 18 "Center"
+    Draw-Text $g '使用率' $pTiny $brDim ($cx - 26) ($cy + 4) 52 10 "Center"
+}
+
+function Draw-ChartItem($g, [string]$kind, [float]$x, [float]$y, [float]$w, [float]$h, $net, $disk) {
+    Draw-Card $g $x $y $w $h
+    $title = if ($kind -eq 'network') { '网络' } else { '硬盘读写' }
+    Draw-Text $g $title $pTitle $brTitle ($x + 12) ($y + 4) 110 16
+    $right = ''
+    if ($kind -eq 'network' -and $net) {
+        $right = if ($null -ne $net.speed_mbps) { "{0} Mbps" -f [int]$net.speed_mbps } else { $net.interface }
+    } elseif ($kind -eq 'disk' -and $disk) {
+        $right = [System.IO.Path]::GetFileName($disk.device)
+    }
+    if ($right) { Draw-Text $g $right $pLabel $brDim ($x + 12) ($y + 4) ($w - 24) 16 "Far" }
+
+    $chartH = [Math]::Max(14, $h - 56)
+    if ($kind -eq 'network') {
+        Draw-Spark $g ($x + 12) ($y + 24) ($w - 24) $chartH $histRx $brPurple $histTx $brOrange
+    } else {
+        Draw-Spark $g ($x + 12) ($y + 24) ($w - 24) $chartH $histRead $brBlue $histWrite $brGreen
+    }
+
+    $v1 = ''; $v2 = ''; $b1 = $brPurple; $b2 = $brOrange
+    if ($kind -eq 'network') {
+        $v1 = '收 ' + (Fmt-Rate $(if ($net) { $net.rx_bytes_per_sec } else { $null }))
+        $v2 = '发 ' + (Fmt-Rate $(if ($net) { $net.tx_bytes_per_sec } else { $null }))
+    } else {
+        $v1 = '读 ' + (Fmt-Rate $(if ($disk) { $disk.read_bytes_per_sec } else { $null })); $b1 = $brBlue
+        $v2 = '写 ' + (Fmt-Rate $(if ($disk) { $disk.write_bytes_per_sec } else { $null })); $b2 = $brGreen
+    }
+    if ($w -ge 200) {
+        Draw-Text $g $v1 $pVal $b1 ($x + 12) ($y + $h - 26) (($w - 24) / 2) 18
+        Draw-Text $g $v2 $pVal $b2 ($x + 12) ($y + $h - 26) ($w - 24) 18 "Far"
+    } else {
+        Draw-Text $g $v1 $pVal $b1 ($x + 12) ($y + $h - 42) ($w - 24) 18
+        Draw-Text $g $v2 $pVal $b2 ($x + 12) ($y + $h - 22) ($w - 24) 18
+    }
+}
+
+function Render-Dashboard($m) {
+    $bmp = New-Object System.Drawing.Bitmap $W, $H
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+    $g.Clear($C_BG)
+
+    $cpu  = $m.cpu
+    $mem  = $m.memory
+    $net  = @($m.network) | Select-Object -First 1
+    $disk = @($m.disks) | Select-Object -First 1
+    $gpu  = @($m.gpus) | Select-Object -First 1
+
+    if ($isPortrait) {
+        Draw-Text $g $m.hostname $fHost $brText 12 2 110 24
+        Draw-Text $g ("{0}:{1}" -f $NasHost, $NasPort) $pLabel $brDim 124 6 180 16
+        $g.FillEllipse($brGreen, 250, 26, 6, 6)
+        Draw-Text $g '已连接' $pLabel $brDim 260 20 46 16 "Far"
+    } else {
+        Draw-Text $g $m.hostname $fHost $brText 12 2 150 24
+        Draw-Text $g ("{0}:{1}" -f $NasHost, $NasPort) $pLabel $brDim 150 6 150 16
+        Draw-Text $g (Get-Date -Format 'HH:mm:ss') $fTime $brText 300 2 168 24 "Far"
+        $g.FillEllipse($brGreen, 392, 32, 6, 6)
+        Draw-Text $g '已连接' $pLabel $brDim 402 26 66 16 "Far"
+    }
+
+    $items = Get-EnabledItems
+    $n = $items.Count
+    if ($n -eq 0) {
+        Draw-Text $g '未选择显示项目' $pTitle $brDim 0 ($H / 2 - 10) $W 20 "Center"
+    } else {
+        $cols = if ($isPortrait) { 1 } else { [Math]::Min(3, $n) }
+        $rows = [Math]::Ceiling($n / $cols)
+        $top = 40; $bottom = 8; $side = 10; $gap = 6
+        $cw = [Math]::Floor(($W - $side * 2 - ($cols - 1) * $gap) / $cols)
+        $ch = [Math]::Floor(($H - $top - $bottom - ($rows - 1) * $gap) / $rows)
+        for ($i = 0; $i -lt $n; $i++) {
+            $r = [Math]::Floor($i / $cols)
+            $c = $i % $cols
+            $x = $side + $c * ($cw + $gap)
+            $y = $top + $r * ($ch + $gap)
+            $kind = $items[$i]
+            if ($kind -eq 'network' -or $kind -eq 'disk') {
+                Draw-ChartItem $g $kind $x $y $cw $ch $net $disk
+            } else {
+                Draw-RingItem $g $kind $x $y $cw $ch $cpu $mem $gpu
+            }
+        }
+    }
+
+    $g.Dispose()
+    return $bmp
+}
+

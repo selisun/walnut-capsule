@@ -6,12 +6,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use screen_adapter_api::{DeviceAdapter, Transport};
 use screen_adapter_turzx_cdc::{DiscoveryError, TurzxCdcAdapter, MODEL_ID};
-use screen_transport_cdc::{CdcTransport, DeviceEvent, DeviceWatcher};
+#[cfg(windows)]
+use screen_transport_cdc::CdcTransport as SerialTransport;
+#[cfg(target_os = "linux")]
+use screen_transport_cdc::PosixSerialTransport as SerialTransport;
+use screen_transport_cdc::{DeviceEvent, DeviceWatcher};
 
 use crate::pattern::{self, Pattern};
 
-fn adapter() -> TurzxCdcAdapter<CdcTransport> {
-    TurzxCdcAdapter::new(CdcTransport::new())
+fn adapter() -> TurzxCdcAdapter<SerialTransport> {
+    TurzxCdcAdapter::new(SerialTransport::new())
 }
 
 fn map_discovery(err: DiscoveryError) -> String {
@@ -19,7 +23,7 @@ fn map_discovery(err: DiscoveryError) -> String {
 }
 
 pub fn list_devices() -> Result<(), String> {
-    let mut transport = CdcTransport::new();
+    let mut transport = SerialTransport::new();
     let all = transport.enumerate().map_err(|e| e.to_string())?;
     println!("enumerate: {} 个 COMPORT 接口候选", all.len());
     for c in &all {
@@ -44,21 +48,27 @@ pub fn device_check() -> Result<(), String> {
 
     adapter.open(&info).map_err(|e| format!("打开失败：{e}"))?;
     println!("open=ok");
-    let settings = adapter
-        .transport()
-        .current_settings()
-        .map_err(|e| format!("读取串口参数失败：{e}"))?;
-    println!(
-        "params: dcb_len={} baud={} data={} parity={} stop={} dtr_ctrl={} rts_ctrl={} cts_flow={}",
-        settings.dcb_length,
-        settings.baud_rate,
-        settings.byte_size,
-        settings.parity,
-        settings.stop_bits,
-        settings.dtr_control,
-        settings.rts_control,
-        settings.outx_cts_flow
-    );
+    // DCB 是 Windows 专有概念；Linux 侧参数由 stty 设置，无法读回同一组字段
+    #[cfg(windows)]
+    {
+        let settings = adapter
+            .transport()
+            .current_settings()
+            .map_err(|e| format!("读取串口参数失败：{e}"))?;
+        println!(
+            "params: dcb_len={} baud={} data={} parity={} stop={} dtr_ctrl={} rts_ctrl={} cts_flow={}",
+            settings.dcb_length,
+            settings.baud_rate,
+            settings.byte_size,
+            settings.parity,
+            settings.stop_bits,
+            settings.dtr_control,
+            settings.rts_control,
+            settings.outx_cts_flow
+        );
+    }
+    #[cfg(not(windows))]
+    println!("params: 115200 cs8 -cstopb -parenb clocal crtscts raw（由 stty 设置）");
 
     let report = adapter.init().map_err(|e| format!("初始化失败：{e}"))?;
     println!("init=ok notes={:?}", report.notes);
@@ -109,17 +119,22 @@ pub fn send_test_frame(text: &str, repeat: u32) -> Result<(), String> {
             rate
         );
 
-        let q_before = adapter.transport().output_queue_bytes().ok();
-        let flush = adapter.transport().flush_with_report();
-        let q_after = adapter.transport().output_queue_bytes().ok();
-        println!(
-            "flush: started_epoch_ms={} elapsed_us={} ok={} error={:?} queue_before={:?} queue_after={:?}",
-            flush.started_epoch_ms, flush.elapsed_us, flush.ok(), flush.error, q_before, q_after
-        );
-        if let Some(err) = flush.error {
-            adapter.close();
-            println!("close=cleanup-after-flush-error");
-            return Err(format!("FlushFileBuffers 失败：{err}"));
+        // FlushFileBuffers 与输出队列长度是 Windows 串口驱动的诊断手段；
+        // Linux tty 写完即进内核队列，没有等价的可查询状态，跳过即可。
+        #[cfg(windows)]
+        {
+            let q_before = adapter.transport().output_queue_bytes().ok();
+            let flush = adapter.transport().flush_with_report();
+            let q_after = adapter.transport().output_queue_bytes().ok();
+            println!(
+                "flush: started_epoch_ms={} elapsed_us={} ok={} error={:?} queue_before={:?} queue_after={:?}",
+                flush.started_epoch_ms, flush.elapsed_us, flush.ok(), flush.error, q_before, q_after
+            );
+            if let Some(err) = flush.error {
+                adapter.close();
+                println!("close=cleanup-after-flush-error");
+                return Err(format!("FlushFileBuffers 失败：{err}"));
+            }
         }
     }
 
@@ -235,7 +250,7 @@ pub fn device_session(seconds: u64) -> Result<(), String> {
 }
 
 fn recover(
-    adapter: &mut TurzxCdcAdapter<CdcTransport>,
+    adapter: &mut TurzxCdcAdapter<SerialTransport>,
     watcher: &DeviceWatcher,
     timeout: Duration,
 ) -> Result<(), String> {

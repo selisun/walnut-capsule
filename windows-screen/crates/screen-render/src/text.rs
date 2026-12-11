@@ -58,13 +58,21 @@ impl TextRenderer for UnavailableTextRenderer {
     }
 }
 
-/// 按平台创建文字渲染器；非 Windows 明确降级为不可用。
+/// 按平台创建文字渲染器；没有可用字体栈的平台明确降级为不可用。
+///
+/// - Windows：GDI 字形轮廓
+/// - Linux（NAS）：系统 FreeType 字形位图
 pub fn create_text_renderer(spec: &FontSpec) -> Result<Box<dyn TextRenderer>, RenderError> {
     #[cfg(windows)]
     {
         crate::font::GdiTextRenderer::new(spec).map(|r| Box::new(r) as Box<dyn TextRenderer>)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::font::freetype::FreeTypeTextRenderer::new(spec)
+            .map(|r| Box::new(r) as Box<dyn TextRenderer>)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = spec;
         Err(RenderError::TextUnavailable)

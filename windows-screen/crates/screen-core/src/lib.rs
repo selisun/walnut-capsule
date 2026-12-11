@@ -29,6 +29,6 @@ pub use snapshot::{
 };
 pub use theme_model::{
     Background, Color, ComponentKind, ComponentStyle, Components, ImageAnchor, ImageFit,
-    LayoutConfig, Overlay, OverlayMetric, OverlaySlot, Palette, RateUnit, ResourceKind,
-    ResourceRef, SlotAlign, ThemeConfig, Typography,
+    LayoutConfig, Overlay, OverlayMetric, OverlayShape, OverlaySlot, Palette, RateUnit,
+    ResourceKind, ResourceRef, ShapeKind, SlotAlign, ThemeConfig, Typography,
 };

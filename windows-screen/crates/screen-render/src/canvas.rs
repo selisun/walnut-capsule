@@ -48,6 +48,70 @@ impl Canvas {
         Ok(())
     }
 
+    /// 用 8 位 alpha 蒙版叠加单色像素（字形位图走这条路径）。
+    ///
+    /// `alpha` 按行优先存储，长度必须为 `width * height`；超出画布的部分自动裁剪。
+    pub fn blend_mask(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        alpha: &[u8],
+        color: Color,
+    ) -> Result<(), RenderError> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let expected = width as usize * height as usize;
+        if alpha.len() != expected {
+            return Err(RenderError::Canvas(format!(
+                "蒙版长度不匹配：{} != {width}×{height}",
+                alpha.len()
+            )));
+        }
+        let canvas_w = self.pixmap.width() as i32;
+        let canvas_h = self.pixmap.height() as i32;
+        let data = self.pixmap.data_mut();
+        let (cr, cg, cb, ca) = (
+            color.r as u32,
+            color.g as u32,
+            color.b as u32,
+            color.a as u32,
+        );
+        for row in 0..height as i32 {
+            let py = y + row;
+            if py < 0 || py >= canvas_h {
+                continue;
+            }
+            for col in 0..width as i32 {
+                let px = x + col;
+                if px < 0 || px >= canvas_w {
+                    continue;
+                }
+                let a = alpha[(row as usize) * (width as usize) + (col as usize)] as u32;
+                if a == 0 {
+                    continue;
+                }
+                // 源像素先与颜色 alpha 相乘，再按「源覆盖目标」与预乘目标混合
+                let sa = a * ca / 255;
+                if sa == 0 {
+                    continue;
+                }
+                let inv = 255 - sa;
+                let idx = ((py as u32 * canvas_w as u32 + px as u32) * 4) as usize;
+                let blend = |src: u32, dst: u8| -> u8 {
+                    ((src * sa / 255 + dst as u32 * inv / 255).min(255)) as u8
+                };
+                data[idx] = blend(cr, data[idx]);
+                data[idx + 1] = blend(cg, data[idx + 1]);
+                data[idx + 2] = blend(cb, data[idx + 2]);
+                data[idx + 3] = blend(255, data[idx + 3]);
+            }
+        }
+        Ok(())
+    }
+
     /// 按缩放与偏移绘制一张背景图（超出画布部分自动裁剪）。
     pub fn draw_pixmap_scaled(
         &mut self,
@@ -58,6 +122,20 @@ impl Canvas {
     ) -> Result<(), RenderError> {
         if !scale.is_finite() || scale <= 0.0 {
             return Err(RenderError::Canvas("背景图缩放非法".to_string()));
+        }
+        // 1:1 贴图（官方皮肤底图与逻辑画布同尺寸）走整数平移路径：
+        // 带 transform 会进入 tiny-skia 的采样分支，每帧多花一次插值开销。
+        if (scale - 1.0).abs() < 1e-6 && dx.fract() == 0.0 && dy.fract() == 0.0 {
+            let paint = PixmapPaint::default();
+            self.pixmap.draw_pixmap(
+                dx as i32,
+                dy as i32,
+                pixmap.as_ref(),
+                &paint,
+                Transform::identity(),
+                None,
+            );
+            return Ok(());
         }
         let paint = PixmapPaint::default();
         let transform = Transform::from_translate(dx, dy).pre_scale(scale, scale);
@@ -166,5 +244,66 @@ mod tests {
     #[test]
     fn zero_size_canvas_fails() {
         assert!(Canvas::new(0, 10).is_err());
+    }
+
+    #[test]
+    fn blend_mask_covers_and_mixes_alpha() {
+        let mut canvas = Canvas::new(4, 2).expect("canvas");
+        canvas.clear(Color::rgb(0, 0, 0));
+        // 一行 4 像素：0（跳过）、255（全覆盖）、128（半透明）、64
+        canvas
+            .blend_mask(0, 0, 4, 1, &[0, 255, 128, 64], Color::rgb(255, 255, 255))
+            .expect("blend");
+        let frame = canvas.into_frame().expect("frame");
+        let px = |i: usize| frame.pixels()[i * 4];
+        assert_eq!(px(0), 0, "alpha=0 不应改变目标");
+        assert_eq!(px(1), 255, "alpha=255 应为纯白");
+        assert!(
+            (127..=129).contains(&px(2)),
+            "alpha=128 应约为半白，实际 {}",
+            px(2)
+        );
+        assert!(
+            (63..=65).contains(&px(3)),
+            "alpha=64 应约为 1/4 白，实际 {}",
+            px(3)
+        );
+    }
+
+    #[test]
+    fn blend_mask_clips_outside_canvas() {
+        let mut canvas = Canvas::new(2, 2).expect("canvas");
+        canvas.clear(Color::rgb(0, 0, 0));
+        // 蒙版只有右下角 (1,1) 落在画布 (0,0)，其余三个像素在画布外
+        canvas
+            .blend_mask(-1, -1, 2, 2, &[255, 255, 255, 255], Color::rgb(0, 255, 0))
+            .expect("blend");
+        let frame = canvas.into_frame().expect("frame");
+        assert_eq!(&frame.pixels()[0..4], &[0, 255, 0, 255], "左上应被绘制");
+        let idx = (1 * 2 + 1) * 4;
+        assert_eq!(
+            &frame.pixels()[idx..idx + 4],
+            &[0, 0, 0, 255],
+            "右下在蒙版范围外，不应被绘制"
+        );
+    }
+
+    #[test]
+    fn blend_mask_rejects_mismatched_len() {
+        let mut canvas = Canvas::new(2, 2).expect("canvas");
+        assert!(canvas
+            .blend_mask(0, 0, 2, 2, &[255], Color::rgb(255, 255, 255))
+            .is_err());
+    }
+
+    #[test]
+    fn zero_sized_mask_is_noop() {
+        let mut canvas = Canvas::new(2, 2).expect("canvas");
+        canvas.clear(Color::rgb(1, 2, 3));
+        canvas
+            .blend_mask(0, 0, 0, 0, &[], Color::rgb(255, 255, 255))
+            .expect("blend");
+        let frame = canvas.into_frame().expect("frame");
+        assert_eq!(&frame.pixels()[0..4], &[1, 2, 3, 255]);
     }
 }

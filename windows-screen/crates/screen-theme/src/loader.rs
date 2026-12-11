@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use screen_core::{OverlaySlot, ResourceKind, ThemeConfig};
+use screen_core::{OverlayShape, OverlaySlot, ResourceKind, ShapeKind, ThemeConfig};
 
 use crate::error::ThemeError;
 
@@ -202,7 +202,20 @@ pub fn validate(theme: &ThemeConfig) -> Result<(), ThemeError> {
             }
             validate_slots(slots, "overlay.variants")?;
         }
-        if overlay.slots.is_empty() && overlay.variants.is_empty() {
+        validate_shapes(&overlay.shapes, "overlay.shapes")?;
+        for (orientation, shapes) in &overlay.shape_variants {
+            if !matches!(orientation.as_str(), "landscape" | "portrait") {
+                return Err(ThemeError::InvalidField(format!(
+                    "overlay.shape_variants 键名：{orientation}"
+                )));
+            }
+            validate_shapes(shapes, "overlay.shape_variants")?;
+        }
+        if overlay.slots.is_empty()
+            && overlay.variants.is_empty()
+            && overlay.shapes.is_empty()
+            && overlay.shape_variants.is_empty()
+        {
             return Err(ThemeError::InvalidField("overlay".to_string()));
         }
     }
@@ -248,10 +261,47 @@ fn validate_slots(slots: &[OverlaySlot], field: &str) -> Result<(), ThemeError> 
     Ok(())
 }
 
+/// 图形槽位校验：数量与几何参数必须合法，避免把设备画糊。
+fn validate_shapes(shapes: &[OverlayShape], field: &str) -> Result<(), ThemeError> {
+    if shapes.len() > 32 {
+        return Err(ThemeError::InvalidField(format!("{field} 数量")));
+    }
+    for shape in shapes {
+        let ok = match shape.kind {
+            ShapeKind::Ring => {
+                shape.radius > 0.0
+                    && shape.thickness > 0.0
+                    && shape.thickness < shape.radius
+                    && shape.sweep_deg > 0.0
+                    && shape.sweep_deg <= 360.0
+                    && (0.0..=1024.0).contains(&shape.cx)
+                    && (0.0..=1024.0).contains(&shape.cy)
+            }
+            ShapeKind::Bar => {
+                shape.w > 0.0
+                    && shape.h > 0.0
+                    && (0.0..=1024.0).contains(&shape.x)
+                    && (0.0..=1024.0).contains(&shape.y)
+                    && shape.x + shape.w <= 1024.0
+            }
+        };
+        if !ok {
+            return Err(ThemeError::InvalidField(format!(
+                "{field}[{:?}]",
+                shape.metric
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 背景变体键名：`{cpu}-{gpu}`，或带方向前缀的 `landscape-{cpu}-{gpu}` / `portrait-{cpu}-{gpu}`。
 fn valid_variant_key(key: &str) -> bool {
     let parts: Vec<&str> = key.split('-').collect();
     let (cpu, gpu) = match parts.as_slice() {
+        // ARM 平台没有 CPU/GPU 厂商之分，底图键固定为 `arm`（可带方向前缀）。
+        ["arm"] => return true,
+        ["landscape" | "portrait", "arm"] => return true,
         [cpu, gpu] => (*cpu, *gpu),
         ["landscape" | "portrait", cpu, gpu] => (*cpu, *gpu),
         _ => return false,
@@ -372,6 +422,32 @@ mod tests {
                 .map(String::as_str),
             Some("pc-intel-nvidia.png")
         );
+    }
+
+    #[test]
+    fn arm_variant_key_is_accepted() {
+        // ARM 平台底图键：`arm` / `landscape-arm` / `portrait-arm`
+        for key in ["arm", "landscape-arm", "portrait-arm"] {
+            let theme =
+                load_str(&with_variants(key, "pc-arm.png", true)).expect("ARM 变体键应通过校验");
+            assert_eq!(
+                theme.background.variants.get(key).map(String::as_str),
+                Some("pc-arm.png")
+            );
+        }
+    }
+
+    #[test]
+    fn arm_variant_key_rejects_extra_parts() {
+        for key in ["landscape-arm-amd", "arm-nvidia", "desktop-arm"] {
+            assert!(
+                matches!(
+                    load_str(&with_variants(key, "pc.png", true)),
+                    Err(ThemeError::InvalidField(_))
+                ),
+                "非法键名应被拒绝：{key}"
+            );
+        }
     }
 
     #[test]

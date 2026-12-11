@@ -9,6 +9,34 @@
 BIN="${TRIM_APPDEST}/hetao-nas"
 chmod 0755 "${BIN}" 2>/dev/null || true
 
+# NAS 端小屏驱动（ADR-46）：二进制 + 串口 udev 规则
+SCREEN_BIN="${TRIM_APPDEST}/hetao-screen-nas"
+chmod 0755 "${SCREEN_BIN}" 2>/dev/null || true
+
+RULE_SRC="${TRIM_APPDEST}/udev/99-hetao-screen.rules"
+RULE_DST="/etc/udev/rules.d/99-hetao-screen.rules"
+
+# 串口属于 root:dialout 0660，服务用户不在 dialout 组，必须装 udev 规则才能读写。
+# 写 /etc/udev 需要 root：优先用免密 sudo，失败则明确提示用户手动执行一条命令。
+install_screen_udev() {
+    [ -f "${RULE_SRC}" ] || return 0
+    if [ "$(id -u)" = "0" ]; then
+        install -m 0644 "${RULE_SRC}" "${RULE_DST}" >/dev/null 2>&1 &&
+            udevadm control --reload-rules >/dev/null 2>&1 &&
+            udevadm trigger --subsystem-match=tty >/dev/null 2>&1
+        return 0
+    fi
+    if sudo -n true 2>/dev/null; then
+        sudo -n install -m 0644 "${RULE_SRC}" "${RULE_DST}" >/dev/null 2>&1 &&
+            sudo -n udevadm control --reload-rules >/dev/null 2>&1 &&
+            sudo -n udevadm trigger --subsystem-match=tty >/dev/null 2>&1
+        return 0
+    fi
+    echo "提示：未能自动安装小屏串口权限（需要 root）。请执行："
+    echo "  sudo install -m 0644 ${RULE_SRC} ${RULE_DST}"
+    echo "  sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty"
+}
+
 PORT_FILE="${TRIM_PKGVAR}/port"
 
 pick_port() {
@@ -51,15 +79,18 @@ fail() {
 
     # 已有合法 port 文件优先：install_init 已把用户端口落盘，callback 只兜底不覆盖。
     if [ -f "${PORT_FILE}" ] && valid_port "$(tr -d '[:space:]' < "${PORT_FILE}")"; then
+        install_screen_udev
         exit 0
     fi
 
     PORT="$(pick_port | tr -d '[:space:]')"
     if valid_port "$PORT"; then
         printf '%s' "$PORT" > "${PORT_FILE}"
+        install_screen_udev
         exit 0
     fi
 
     printf '%s' 8765 > "${PORT_FILE}"
+    install_screen_udev
     exit 0
 }

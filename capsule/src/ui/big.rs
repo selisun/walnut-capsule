@@ -148,8 +148,9 @@ impl CapsuleView {
                         let bw = ((geom.w - GAP * (geom.count as f32 - 1.0)) / geom.count as f32)
                             .max(1.2);
                         let bx = geom.x + i as f32 * (bw + GAP);
+                        let wash_c = pal::map((ACCENT.0, ACCENT.1, ACCENT.2, 26));
                         let mut wash = Paint::default();
-                        wash.set_color_rgba8(ACCENT.0, ACCENT.1, ACCENT.2, 26);
+                        wash.set_color_rgba8(wash_c.0, wash_c.1, wash_c.2, wash_c.3);
                         if let Some(r) =
                             Rect::from_xywh(bx - 1.0, geom.y - 2.0, bw + 2.0, geom.h + 2.0)
                         {
@@ -157,8 +158,9 @@ impl CapsuleView {
                         }
                         let outline =
                             rounded_rect(bx - 1.5, geom.y - 2.0, bw + 3.0, geom.h + 3.0, 1.5);
+                        let line_c = pal::map(ACCENT);
                         let mut paint = Paint::default();
-                        paint.set_color_rgba8(ACCENT.0, ACCENT.1, ACCENT.2, 255);
+                        paint.set_color_rgba8(line_c.0, line_c.1, line_c.2, line_c.3);
                         paint.anti_alias = true;
                         let stroke = Stroke {
                             width: 1.5,
@@ -393,6 +395,7 @@ pub(super) fn draw_big_series(
     if pts.len() < 2 {
         return;
     }
+    let c = pal::map(c);
     let px_at = |p: &(f32, f32)| (x + p.0.clamp(0.0, 1.0) * w, y + p.1.clamp(0.0, 1.0) * h);
     if fill {
         let mut pb = PathBuilder::new();

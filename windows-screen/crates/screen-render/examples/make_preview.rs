@@ -1,9 +1,13 @@
 //! 生成小屏主题预览图（192×288）：先用真实 GDI 字体渲染 320×480，再双线性缩放。
 //!
-//! 用法：cargo run -p screen-render --example make_preview -- <主题.json> <输出.png>
+//! 用法：cargo run -p screen-render --example make_preview -- <主题.json> <输出.png> [显示项] [背景图] [portrait|landscape]
+//!
+//! 第 4 个参数给背景图时，按「图片 + 数值」链路渲染（官方皮肤 / 新拟态底板）。
 
 use screen_core::{ComponentKind, Orientation, ScreenProfile};
-use screen_render::{create_text_renderer, render_legacy, FontSpec, LegacyData};
+use screen_render::{
+    create_text_renderer, render_legacy, render_legacy_bg, BackgroundImage, FontSpec, LegacyData,
+};
 
 const SRC_W: u32 = 320;
 const SRC_H: u32 = 480;
@@ -25,16 +29,16 @@ fn parse_kind(s: &str) -> Option<ComponentKind> {
     }
 }
 
-fn sample(src: &[u8], x: f32, y: f32) -> [f32; 4] {
-    let x = x.clamp(0.0, (SRC_W - 1) as f32);
-    let y = y.clamp(0.0, (SRC_H - 1) as f32);
+fn sample(src: &[u8], src_w: u32, src_h: u32, x: f32, y: f32) -> [f32; 4] {
+    let x = x.clamp(0.0, (src_w - 1) as f32);
+    let y = y.clamp(0.0, (src_h - 1) as f32);
     let x0 = x.floor() as usize;
     let y0 = y.floor() as usize;
-    let x1 = (x0 + 1).min((SRC_W - 1) as usize);
-    let y1 = (y0 + 1).min((SRC_H - 1) as usize);
+    let x1 = (x0 + 1).min((src_w - 1) as usize);
+    let y1 = (y0 + 1).min((src_h - 1) as usize);
     let fx = x - x0 as f32;
     let fy = y - y0 as f32;
-    let at = |px: usize, py: usize, c: usize| src[(py * SRC_W as usize + px) * 4 + c] as f32;
+    let at = |px: usize, py: usize, c: usize| src[(py * src_w as usize + px) * 4 + c] as f32;
     let mut out = [0.0f32; 4];
     for (c, slot) in out.iter_mut().enumerate() {
         let a = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
@@ -78,8 +82,6 @@ fn main() {
     let json = std::fs::read_to_string(&theme_path).expect("读取主题文件失败");
     let theme = screen_theme::load_str(&json).expect("解析主题失败");
 
-    let profile = ScreenProfile::new("p", SRC_W, SRC_H, Orientation::Portrait, true)
-        .expect("固定 320×480 竖屏 Profile 必须有效");
     let data = preview_data();
     let mut text = create_text_renderer(&FontSpec {
         family: theme.typography.family.clone(),
@@ -95,29 +97,71 @@ fn main() {
     .expect("GDI 文字渲染器不可用");
 
     let visible = match args.next() {
-        Some(list) => list.split(',').filter_map(parse_kind).collect::<Vec<_>>(),
-        None => theme.components.visible.clone(),
+        Some(list) if !list.trim().is_empty() && list != "-" => {
+            list.split(',').filter_map(parse_kind).collect::<Vec<_>>()
+        }
+        _ => theme.components.visible.clone(),
     };
-    let frame =
-        render_legacy(&profile, &theme, &data, &visible, Some(text.as_mut())).expect("渲染失败");
 
+    // 可选：背景图 + 方向。给了背景图就走「底图 + 数值」链路（官方皮肤 / 新拟态底板）。
+    let bg_path = args.next().filter(|s| !s.trim().is_empty() && s != "-");
+    let orientation = match args.next().as_deref() {
+        Some("landscape") => Orientation::Landscape,
+        _ => Orientation::Portrait,
+    };
+    let (src_w, src_h) = if orientation == Orientation::Landscape {
+        (480, 320)
+    } else {
+        (SRC_W, SRC_H)
+    };
+    let profile = ScreenProfile::new("p", src_w, src_h, orientation, true)
+        .expect("固定尺寸 Profile 必须有效");
+
+    let frame = match bg_path {
+        Some(path) => {
+            let bytes = std::fs::read(&path).expect("读取背景图失败");
+            let bg = BackgroundImage::from_png(&bytes).expect("解码背景图失败");
+            render_legacy_bg(
+                &profile,
+                &theme,
+                &data,
+                &visible,
+                Some(text.as_mut()),
+                Some(&bg),
+            )
+            .expect("渲染失败")
+        }
+        None => {
+            render_legacy(&profile, &theme, &data, &visible, Some(text.as_mut())).expect("渲染失败")
+        }
+    };
+
+    // 第 6 个参数 `--full`：不缩放，直接输出 320×480 / 480×320 原尺寸（调槽位几何用）。
+    let full = args.next().as_deref() == Some("--full");
+    let (out_w, out_h) = if full {
+        (src_w, src_h)
+    } else if orientation == Orientation::Landscape {
+        (288, 192)
+    } else {
+        (OUT_W, OUT_H)
+    };
     let src = frame.pixels();
-    let mut pixmap = tiny_skia::Pixmap::new(OUT_W, OUT_H).expect("pixmap");
+    let mut pixmap = tiny_skia::Pixmap::new(out_w, out_h).expect("pixmap");
     let dst = pixmap.data_mut();
-    let sx = SRC_W as f32 / OUT_W as f32;
-    let sy = SRC_H as f32 / OUT_H as f32;
-    for y in 0..OUT_H as usize {
-        for x in 0..OUT_W as usize {
+    let sx = src_w as f32 / out_w as f32;
+    let sy = src_h as f32 / out_h as f32;
+    for y in 0..out_h as usize {
+        for x in 0..out_w as usize {
             // 像素中心对齐采样，避免缩略图整体偏半像素
             let fx = (x as f32 + 0.5) * sx - 0.5;
             let fy = (y as f32 + 0.5) * sy - 0.5;
-            let px = sample(src, fx, fy);
-            let i = (y * OUT_W as usize + x) * 4;
+            let px = sample(src, src_w, src_h, fx, fy);
+            let i = (y * out_w as usize + x) * 4;
             for (c, v) in px.iter().enumerate() {
                 dst[i + c] = v.round().clamp(0.0, 255.0) as u8;
             }
         }
     }
     pixmap.save_png(&out_path).expect("保存 PNG 失败");
-    println!("OK: {out_path} ({SRC_W}x{SRC_H} -> {OUT_W}x{OUT_H})");
+    println!("OK: {out_path} ({src_w}x{src_h} -> {out_w}x{out_h}, orientation={orientation:?})");
 }

@@ -3,7 +3,7 @@
 ; 说明：免管理员安装（装到用户目录），创建开始菜单/桌面快捷方式，可选开机自启。
 
 #define AppName "核桃胶囊"
-#define AppVer "0.3.13"
+#define AppVer "0.3.23"
 #define AppExe "hetao-capsule.exe"
 #define AppPublisher "蓝胖纸"
 ; 小屏进程必须随安装包一起分发，缺失时直接让编译失败，避免静默产出「没有小屏」的安装包
@@ -61,6 +61,11 @@ Source: "LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; JSON 必须随版本覆盖：新增品牌变体/修正哈希后，老用户也能拿到；
 ; 图片用 onlyifdoesntexist 避免覆盖用户自行替换的底图；uninsneveruninstall 卸载不删
 Source: "themes\*.json"; DestDir: "{userappdata}\hetao-capsule\screen\themes"; Flags: ignoreversion
+; ARM 专用底图由我们维护（用户不会定制），必须随版本覆盖：否则同名旧图会被 onlyifdoesntexist 跳过
+Source: "themes\pc*-arm.png"; DestDir: "{userappdata}\hetao-capsule\screen\themes"; Flags: ignoreversion uninsneveruninstall
+; 新增主题（月轮 / 云阶）的底板同样由我们维护，版式坐标与底图强绑定，必须随版本覆盖
+Source: "themes\l2-rings-*.png"; DestDir: "{userappdata}\hetao-capsule\screen\themes"; Flags: ignoreversion uninsneveruninstall
+Source: "themes\l3-masonry-*.png"; DestDir: "{userappdata}\hetao-capsule\screen\themes"; Flags: ignoreversion uninsneveruninstall
 Source: "themes\*"; DestDir: "{userappdata}\hetao-capsule\screen\themes"; Flags: onlyifdoesntexist uninsneveruninstall
 
 [Icons]

@@ -1,0 +1,22 @@
+{
+  "id": "warm-sand",
+  "name": "暖沙",
+  "base": "light",
+  "colors": {
+    "surface": "#F7F1E6F2",
+    "bigSurface": "#F7F1E6",
+    "card": "#FFFDF8FA",
+    "cardSub": "#F3EBDD",
+    "line": "#E4D8C6",
+    "track": "#E9DFCF",
+    "textPrimary": "#2E2A24",
+    "textSecondary": "#6F6658",
+    "accent": "#B8742A",
+    "read": "#1F63D6",
+    "write": "#2E8B57",
+    "rx": "#8B4FD8",
+    "tx": "#D97723",
+    "warn": "#C46A1B",
+    "danger": "#C0392B"
+  }
+}

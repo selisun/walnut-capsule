@@ -26,14 +26,16 @@ const (
 type Server struct {
 	col      *metrics.Collector
 	tok      *TokenStore
+	screen   ScreenDeps
 	upgrader websocket.Upgrader
 	conns    int32
 }
 
-func New(col *metrics.Collector, tok *TokenStore) *Server {
+func New(col *metrics.Collector, tok *TokenStore, screen ScreenDeps) *Server {
 	return &Server{
-		col: col,
-		tok: tok,
+		col:    col,
+		tok:    tok,
+		screen: screen,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 4096,
@@ -55,6 +57,8 @@ func (s *Server) Handler() http.Handler {
 	// 对外 API 一律要求配对令牌：不允许任何免鉴权访问（含健康检查）。
 	mux.HandleFunc("/health", s.auth(s.handleHealth))
 	mux.HandleFunc("/metrics", s.auth(s.handleMetrics))
+	// NAS 端小屏设置：与电脑端「写配置 + 重启进程」同构，供客户端下发。
+	mux.HandleFunc("/screen/config", s.auth(s.handleScreenConfig))
 	mux.HandleFunc("/ws", s.handleWS)
 	return mux
 }

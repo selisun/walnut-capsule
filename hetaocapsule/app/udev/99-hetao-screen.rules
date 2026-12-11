@@ -1,0 +1,8 @@
+# 图灵智显 3.5 英寸屏：授予 package 用户读写权限，并让 ModemManager 不要接管
+# 安装位置：/etc/udev/rules.d/99-hetao-screen.rules（需要 root）
+# 生效：sudo udevadm control --reload-rules && sudo udevadm trigger
+#
+# 不使用 MODE="0666"：ADR-46 D7 明确要求按组授权，避免任何本地用户都能写屏幕。
+
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="5722", \
+  MODE="0660", GROUP="hetao-capsule", ENV{ID_MM_DEVICE_IGNORE}="1"

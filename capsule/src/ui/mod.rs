@@ -2,6 +2,13 @@
 //! （早期预留的 bar_view / ring_view 空壳已删除，形态统一由 capsule_view 承载。）
 
 pub mod capsule_view;
+pub mod palette;
+pub mod theme_preview;
+
+/// 按主题 id 切换胶囊/面板调色板。未知 id 回落浅色。
+pub fn apply_capsule_theme(theme_id: &str) {
+    palette::set(&crate::theme::colors_for(theme_id));
+}
 
 use crate::data::Frame;
 use crate::font::Font;

@@ -1,0 +1,99 @@
+﻿$logPath = Join-Path $scriptDir "screen.log"
+function Write-Log([string]$text) {
+    Add-Content -Path $logPath -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $text) -Encoding UTF8
+}
+Write-Log ("start orientation=" + $Orientation)
+
+# 单实例：多个进程抢 COM3 会互相把端口关掉
+$mutex = New-Object System.Threading.Mutex($false, "Global\HetaoCapsuleScreen")
+if (-not $mutex.WaitOne(0)) {
+    Write-Log "another instance is already running, exit"
+    exit
+}
+
+function Open-ScreenPort {
+    for ($i = 1; $i -le 10; $i++) {
+        $p = $null
+        try {
+            $p = New-Object System.IO.Ports.SerialPort $PortName, 115200, 'None', 8, 'One'
+            $p.Handshake = [System.IO.Ports.Handshake]::RequestToSend
+            $p.DtrEnable = $true
+            $p.WriteTimeout = 30000
+            $p.Open()
+            Start-Sleep -Milliseconds 2000
+            $o = New-Object byte[] 16
+            $o[5] = 121; $o[6] = [byte]($orientValue + 100)
+            $o[7] = [byte]($W -shr 8); $o[8] = [byte]($W -band 255)
+            $o[9] = [byte]($H -shr 8); $o[10] = [byte]($H -band 255)
+            $p.Write($o, 0, 16)
+            Start-Sleep -Milliseconds 150
+            Write-Log ("port open ok: " + $PortName)
+            return $p
+        } catch {
+            if ($p) { try { $p.Dispose() } catch { } }
+            Write-Log ("port open retry $i : " + $_.Exception.Message)
+            Start-Sleep -Seconds 3
+        }
+    }
+    throw "无法打开串口 $PortName"
+}
+
+$port = Open-ScreenPort
+
+try {
+    while ($true) {
+        try {
+            $newOrient = Read-ClientScreenOrientation
+            if ($newOrient -and $newOrient -ne $Orientation -and $validOrient -contains $newOrient) {
+                $Orientation = $newOrient
+                $orientValue = $orientMap[$Orientation]
+                $isPortrait = ($orientValue -eq 0 -or $orientValue -eq 1)
+                if ($isPortrait) { $W = 320; $H = 480 } else { $W = 480; $H = 320 }
+                $o = New-Object byte[] 16
+                $o[5] = 121; $o[6] = [byte]($orientValue + 100)
+                $o[7] = [byte]($W -shr 8); $o[8] = [byte]($W -band 255)
+                $o[9] = [byte]($H -shr 8); $o[10] = [byte]($H -band 255)
+                try {
+                    $port.Write($o, 0, 16)
+                } catch {
+                    Write-Log ("[orient-write] " + $_.Exception.Message)
+                    try { $port.Dispose() } catch { }
+                    $port = Open-ScreenPort
+                }
+                Start-Sleep -Milliseconds 150
+                Write-Log ("orientation -> " + $Orientation)
+            }
+
+            $resp = Invoke-WebRequest -Uri ("http://{0}:{1}/metrics" -f $NasHost, $NasPort) -Headers @{ Authorization = "Bearer $token" } -TimeoutSec 4 -UseBasicParsing
+            $m = ([System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())) | ConvertFrom-Json
+            Add-History $m
+            $bmp = if ($isPortrait) { Render-Portrait $m } else { Render-Frame $m }
+
+            try {
+                Send-Frame $bmp $port
+            } catch {
+                Write-Log ("[send] " + $_.Exception.Message)
+                try { $port.Dispose() } catch { }
+                $port = Open-ScreenPort
+                Send-Frame $bmp $port
+            }
+            $bmp.Dispose()
+        } catch {
+            Write-Log ("[loop] " + $_.Exception.ToString())
+            try {
+                $bmp = Render-Error $_.Exception.Message
+                Send-Frame $bmp $port
+                $bmp.Dispose()
+            } catch {
+                Write-Log ("[error-frame] " + $_.Exception.ToString())
+            }
+            Start-Sleep -Seconds 2
+        }
+        if ($Once) { break }
+        Start-Sleep -Seconds $Interval
+    }
+} finally {
+    try { if ($port -and $port.IsOpen) { $port.Close() } } catch { }
+    try { if ($port) { $port.Dispose() } } catch { }
+    try { $mutex.ReleaseMutex() } catch { }
+}

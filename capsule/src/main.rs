@@ -15,7 +15,12 @@ mod pc_metrics;
 #[allow(dead_code)]
 mod screen_bridge;
 mod screen_native;
+mod screen_remote;
+/// 主题结构 + 对比度校正：暂未接入渲染，先做纯逻辑与测试。
+#[allow(dead_code)]
+mod theme;
 mod ui;
+mod update;
 
 fn main() {
     // 单实例：已有胶囊在跑（含升级后旧版本仍在运行的情况）就不再起第二个，
@@ -28,7 +33,8 @@ fn main() {
     screen_native::log_startup(&config.screen);
     // 小屏由胶囊后台托管：写配置 → 拉起 hetao-screen.exe → 巡检重启。
     // 兼容引擎（PowerShell）已下线，启用即走 native。
-    if config.screen.enabled {
+    // 选「NAS 端」时本机让位：不拉起进程、不打开串口，避免与 NAS 抢设备。
+    if config.screen.enabled && config.screen.position != config::SCREEN_POSITION_NAS {
         screen_native::start(&config.screen);
     } else {
         // 上次是「关闭小屏」关掉的：顺手清掉异常退出可能残留的进程

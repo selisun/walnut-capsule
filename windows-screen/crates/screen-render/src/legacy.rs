@@ -4,8 +4,8 @@
 //! 主题通过 `render = "legacy-single" | "legacy-dual"` 选用。
 
 use screen_core::{
-    Color, ComponentKind, FrameBuffer, OverlayMetric, RateUnit, ScreenProfile, SlotAlign,
-    ThemeConfig,
+    Color, ComponentKind, FrameBuffer, OverlayMetric, OverlayShape, RateUnit, ScreenProfile,
+    ShapeKind, SlotAlign, ThemeConfig,
 };
 use tiny_skia::PathBuilder;
 
@@ -163,6 +163,12 @@ fn draw_overlay(
         "portrait"
     };
     let slots = overlay.variants.get(orientation).unwrap_or(&overlay.slots);
+    // 先补画进度（环形弧 / 进度条），再把数值盖在上面。
+    let shapes = overlay
+        .shape_variants
+        .get(orientation)
+        .unwrap_or(&overlay.shapes);
+    draw_overlay_shapes(canvas, shapes, theme, data)?;
     for slot in slots {
         let Some(mut value) = overlay_value(slot.metric, data, slot.decimals, slot.rate_unit)
         else {
@@ -171,17 +177,92 @@ fn draw_overlay(
         if let Some(suffix) = slot.suffix.as_deref() {
             value.push_str(suffix);
         }
-        let color = slot.color.unwrap_or(theme.palette.text);
-        let box_w = if slot.w > 0.0 { slot.w } else { 240.0 };
-        let tw = estimate_text_width(&value, slot.size);
-        let x = match slot.align {
-            SlotAlign::Left => slot.x,
-            SlotAlign::Right => slot.x + (box_w - tw).max(0.0),
-            SlotAlign::Center => slot.x + ((box_w - tw) / 2.0).max(0.0),
+        let color = if data.online {
+            slot.color
+        } else {
+            slot.color_offline.or(slot.color)
+        }
+        .unwrap_or(theme.palette.text);
+        // 用实测宽度做对齐：估算宽度有偏差，会让居中和右对齐整体偏移。
+        let tw = text_width(text, &value, slot.size);
+        // 槽位宽为 0 时，`x` 直接当锚点：Left=左缘、Right=右缘、Center=中心。
+        let (x, box_w) = if slot.w > 0.0 {
+            let x = match slot.align {
+                SlotAlign::Left => slot.x,
+                SlotAlign::Right => slot.x + (slot.w - tw).max(0.0),
+                SlotAlign::Center => slot.x + ((slot.w - tw) / 2.0).max(0.0),
+            };
+            (x, slot.w)
+        } else {
+            let x = match slot.align {
+                SlotAlign::Left => slot.x,
+                SlotAlign::Right => slot.x - tw,
+                SlotAlign::Center => slot.x - tw / 2.0,
+            };
+            (x, 240.0)
         };
         draw(canvas, text, &value, x, slot.y, box_w, slot.size, color)?;
     }
     Ok(())
+}
+
+/// 底图上的空轨道补色：环形表盘按百分比画弧，进度条按百分比从左填充。
+fn draw_overlay_shapes(
+    canvas: &mut Canvas,
+    shapes: &[OverlayShape],
+    theme: &ThemeConfig,
+    data: &LegacyData,
+) -> Result<(), RenderError> {
+    for shape in shapes {
+        let Some(pct) = overlay_percent(shape.metric, data) else {
+            continue;
+        };
+        let pct = pct.clamp(0.0, 100.0);
+        if pct <= 0.0 {
+            continue;
+        }
+        let color = shape.color.unwrap_or(theme.palette.accent);
+        match shape.kind {
+            ShapeKind::Bar => {
+                let w = shape.w * pct / 100.0;
+                if w >= 0.5 {
+                    let radius = (shape.h / 2.0).min(w / 2.0);
+                    if let Some(path) = round_rect_path(shape.x, shape.y, w, shape.h, radius) {
+                        canvas.fill_path(&path, color)?;
+                    }
+                }
+            }
+            ShapeKind::Ring => {
+                // 与底板 CSS `conic-gradient(from <start_deg>deg, …)` 一致：
+                // 0° 指向 12 点方向、顺时针增加，因此不做任何角度偏移。
+                let from = shape.start_deg;
+                let to = from + shape.sweep_deg * pct / 100.0;
+                canvas.draw_ring(
+                    shape.cx,
+                    shape.cy,
+                    shape.radius,
+                    shape.thickness,
+                    from,
+                    to,
+                    color,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 进度类指标取 0–100 的百分比；非百分比指标不参与补色。
+fn overlay_percent(metric: OverlayMetric, data: &LegacyData) -> Option<f32> {
+    match metric {
+        OverlayMetric::Cpu => data.cpu,
+        OverlayMetric::Gpu => data.gpu,
+        OverlayMetric::Memory => data.mem,
+        OverlayMetric::PcCpu => data.pc_cpu,
+        OverlayMetric::PcGpu => data.pc_gpu,
+        OverlayMetric::PcMemory => data.pc_mem,
+        _ => None,
+    }
 }
 
 /// 旧预设：主题没写 `overlay.slots` 时，按 320×480 官方三环底图的固定环心贴数值。
@@ -309,6 +390,14 @@ fn overlay_value(
         OverlayMetric::DiskRead => data.read.map(rate),
         OverlayMetric::DiskWrite => data.write.map(rate),
         OverlayMetric::Host => data.host.clone(),
+        OverlayMetric::PcCpu => data.pc_cpu.map(num),
+        OverlayMetric::PcGpu => data.pc_gpu.map(num),
+        OverlayMetric::PcGpuTemp => data.pc_gpu_temp.map(num),
+        OverlayMetric::PcMemory => data.pc_mem.map(num),
+        OverlayMetric::Clock => {
+            crate::metrics::local_clock().map(|c| format!("{:02}:{:02}", c.hour, c.minute))
+        }
+        OverlayMetric::Status => Some(if data.online { "在线" } else { "离线" }.to_string()),
     }
 }
 
@@ -682,11 +771,12 @@ fn draw_dual_card(
         base.to_string()
     };
     if kind == ComponentKind::Network {
-        // 双显右列「电脑 网络」用本机网卡速率；NAS 列仍用 NAS 上报值
-        let (up, down) = if local {
+        // 双显右列「电脑 网络」用本机网卡速率；NAS 列仍用 NAS 上报值。
+        // 语义：收 = 下载（rx / down），发 = 上传（tx / up）。
+        let (recv, send) = if local {
             (data.pc_rx, data.pc_tx)
         } else {
-            (data.up, data.down)
+            (data.down, data.up)
         };
         // 收发行字号：横屏 18px、竖屏 18px（原 16/15），极窄卡片才回退 14px。
         let (name_size, rate_size, name_y, line1_y, line2_y, inset) = if landscape {
@@ -706,8 +796,8 @@ fn draw_dual_card(
             name_size,
             theme.palette.dim,
         )?;
-        let line1 = format!("收 {}", rate(up));
-        let line2 = format!("发 {}", rate(down));
+        let line1 = format!("收 {}", rate(recv));
+        let line2 = format!("发 {}", rate(send));
         draw(
             canvas,
             text,
@@ -1493,6 +1583,38 @@ mod tests {
         assert!(joined.contains("发 --"), "{joined}");
     }
 
+    /// NAS 列方向锚定：收 = 下载（down），发 = 上传（up），与旧 `.ps1` 双显一致。
+    #[test]
+    fn dual_nas_network_receive_is_down_and_send_is_up() {
+        for portrait in [true, false] {
+            let mut rec = Recorder(Vec::new());
+            let data = LegacyData {
+                up: Some(1024 * 1024),       // 上传 1.0 MB/s
+                down: Some(2 * 1024 * 1024), // 下载 2.0 MB/s
+                pc_rx: None,
+                pc_tx: None,
+                ..data()
+            };
+            render_legacy(
+                &profile(portrait),
+                &theme("legacy-dual"),
+                &data,
+                &kinds(),
+                Some(&mut rec),
+            )
+            .expect("render");
+            let joined = rec.0.join("|");
+            assert!(
+                joined.contains("收 2.0 MB/s"),
+                "NAS 收应显示下载速率（portrait={portrait}）：{joined}"
+            );
+            assert!(
+                joined.contains("发 1.0 MB/s"),
+                "NAS 发应显示上传速率（portrait={portrait}）：{joined}"
+            );
+        }
+    }
+
     /// 记录文本、字号与 y 坐标，用于版式断言。
     struct SizedRecorder(Vec<(String, f32, f32)>);
 
@@ -2073,21 +2195,27 @@ mod tests {
                 size: 20.0,
                 align: SlotAlign::Right,
                 color: Some(Color::rgb(255, 255, 255)),
+                color_offline: None,
                 suffix: Some("%".into()),
                 decimals: 0,
                 rate_unit: RateUnit::Auto,
             }],
             variants: Default::default(),
+            shapes: Default::default(),
+            shape_variants: Default::default(),
         });
         let mut rec = XRecorder(Vec::new());
         render_legacy_bg(&p, &th, &data(), &kinds(), Some(&mut rec), Some(&bg)).expect("render");
+        // 「%」与数值同号绘制，不再单独拆成半号后缀
         let (text, x, y) = rec
             .0
             .iter()
             .find(|(t, _, _)| t == "42%")
-            .expect("槽位应贴出 CPU 数值");
+            .expect("槽位应贴出带百分号的 CPU 数值");
+        assert_eq!(text, "42%");
         assert_eq!(*y, 40.0, "数值应落在声明的 y");
-        let right = x + estimate_text_width("42%", 20.0);
+        let num_w = estimate_text_width("42%", 20.0);
+        let right = *x + num_w;
         assert!(
             (right - 160.0).abs() < 1.0,
             "右对齐应贴到 x+w：right={right}"
@@ -2107,11 +2235,14 @@ mod tests {
                 size: 16.0,
                 align: SlotAlign::Left,
                 color: None,
+                color_offline: None,
                 suffix: None,
                 decimals: 0,
                 rate_unit: RateUnit::Auto,
             }],
             variants: Default::default(),
+            shapes: Default::default(),
+            shape_variants: Default::default(),
         });
         let mut data = data();
         data.gpu_temp = None;
@@ -2137,11 +2268,14 @@ mod tests {
                 size: 16.0,
                 align: SlotAlign::Left,
                 color: None,
+                color_offline: None,
                 suffix: None,
                 decimals: 1,
                 rate_unit: RateUnit::Mb,
             }],
             variants: Default::default(),
+            shapes: Default::default(),
+            shape_variants: Default::default(),
         });
         let mut data = data();
         data.read = Some(12 * 1024 * 1024);
@@ -2167,11 +2301,14 @@ mod tests {
                 size: 16.0,
                 align: SlotAlign::Left,
                 color: None,
+                color_offline: None,
                 suffix: None,
                 decimals: 1,
                 rate_unit: RateUnit::Auto,
             }],
             variants: Default::default(),
+            shapes: Default::default(),
+            shape_variants: Default::default(),
         });
         let mut data = data();
         data.read = Some(1536);
@@ -2194,6 +2331,7 @@ mod tests {
             size: 20.0,
             align: SlotAlign::Left,
             color: None,
+            color_offline: None,
             suffix: None,
             decimals: 0,
             rate_unit: RateUnit::Auto,
@@ -2206,6 +2344,7 @@ mod tests {
         th.overlay = Some(screen_core::Overlay {
             slots: Vec::new(),
             variants,
+            ..Default::default()
         });
 
         for (portrait, want) in [(false, 200.0), (true, 300.0)] {
@@ -2244,11 +2383,14 @@ mod tests {
                 size: 16.0,
                 align: SlotAlign::Left,
                 color: None,
+                color_offline: None,
                 suffix: None,
                 decimals: 1,
                 rate_unit: RateUnit::MbFit,
             }],
             variants: Default::default(),
+            shapes: Default::default(),
+            shape_variants: Default::default(),
         });
         let mut data = data();
         data.down = Some(10 * 1024 * 1024);

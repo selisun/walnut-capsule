@@ -132,12 +132,48 @@ fn net_totals() -> Option<(u64, u64)> {
             if row.OperStatus.0 != 1 || row.Type == 24 || row.Type == 131 {
                 continue;
             }
+            // 排除 WAN Miniport / 内核调试 / 隧道等伪接口：它们会镜像同一份流量，
+            // 与物理网卡一起累加会让速率成倍虚高（实测 4 个 Up 接口 → 显示值为真实值 4 倍）。
+            if is_pseudo_interface(&row.Description) {
+                continue;
+            }
             rx = rx.saturating_add(row.InOctets);
             tx = tx.saturating_add(row.OutOctets);
         }
         FreeMibTable(table as *const _);
         Some((rx, tx))
     }
+}
+
+/// 伪接口（WAN Miniport / 内核调试 / 隧道 / 虚拟交换机等）不承载独立物理流量，
+/// 却会镜像同一份收发字节，累加时会造成成倍重复计数，必须排除。
+fn is_pseudo_interface(description: &[u16]) -> bool {
+    let end = description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(description.len());
+    let name = String::from_utf16_lossy(&description[..end]).to_ascii_lowercase();
+    // 空描述无法判定为物理网卡，保守排除，避免未知接口把速率算重。
+    if name.is_empty() {
+        return true;
+    }
+    const KEYS: [&str; 12] = [
+        "wan miniport",
+        "miniport",
+        "kernel debug",
+        "teredo",
+        "ip-https",
+        "6to4",
+        "loopback",
+        "virtual",
+        "pseudo",
+        // Windows NDIS 过滤层伪接口：与物理网卡描述同前缀，但收发字节完全镜像，
+        // 不排除会与物理网卡重复累加（实测 1 张网卡 + 3 个过滤层 = 4 倍）。
+        "wfp",
+        "qos packet scheduler",
+        "lightweight filter",
+    ];
+    KEYS.iter().any(|k| name.contains(k))
 }
 
 fn mem_pct() -> Option<f32> {
@@ -246,5 +282,28 @@ mod tests {
         if net_totals().is_some() {
             assert_eq!(s.net_rates(), (None, None), "首次采样只能建立基线");
         }
+    }
+
+    #[test]
+    fn pseudo_interfaces_are_rejected() {
+        let enc = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert!(is_pseudo_interface(&enc("WAN Miniport (IP)")));
+        assert!(is_pseudo_interface(&enc(
+            "Microsoft Kernel Debug Network Adapter"
+        )));
+        assert!(is_pseudo_interface(&enc(
+            "Teredo Tunneling Pseudo-Interface"
+        )));
+        assert!(is_pseudo_interface(&[]));
+        // NDIS 过滤层伪接口：描述与物理网卡同前缀，但收发字节完全镜像，必须排除。
+        assert!(is_pseudo_interface(&enc(
+            "Realtek Gaming 2.5GbE Family Controller #2-WFP Native MAC Layer LightWeight Filter-0000"
+        )));
+        assert!(is_pseudo_interface(&enc(
+            "Realtek Gaming 2.5GbE Family Controller #2-QoS Packet Scheduler-0000"
+        )));
+        assert!(!is_pseudo_interface(&enc(
+            "Realtek Gaming 2.5GbE Family Controller #2"
+        )));
     }
 }

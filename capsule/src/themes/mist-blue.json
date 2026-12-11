@@ -1,0 +1,22 @@
+{
+  "id": "mist-blue",
+  "name": "雾蓝",
+  "base": "light",
+  "colors": {
+    "surface": "#EEF3F9F2",
+    "bigSurface": "#EEF3F9",
+    "card": "#FFFFFFFA",
+    "cardSub": "#E9EFF7",
+    "line": "#D7E0EC",
+    "track": "#DDE5F0",
+    "textPrimary": "#1D2733",
+    "textSecondary": "#5E6E84",
+    "accent": "#2F6FD0",
+    "read": "#0B5CD5",
+    "write": "#2E8B57",
+    "rx": "#8B4FD8",
+    "tx": "#D97723",
+    "warn": "#C46A1B",
+    "danger": "#C0392B"
+  }
+}

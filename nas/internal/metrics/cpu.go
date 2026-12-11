@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,8 +51,12 @@ func newCPUSampler(proc, sys string) *cpuSampler {
 func (s *cpuSampler) vendorName() string { return s.vendor }
 
 // readCPUVendor 从 /proc/cpuinfo 的 vendor_id 判断厂商。
-// x86 上固定是 GenuineIntel / AuthenticAMD；ARM 机器没有该字段，返回空。
+// x86 上固定是 GenuineIntel / AuthenticAMD；ARM 机器没有该字段，
+// 按构建架构直接判为 arm（小屏据此一律选 ARM 专用底图）。
 func readCPUVendor(procDir string) string {
+	if runtime.GOARCH == "arm64" || runtime.GOARCH == "arm" {
+		return "arm"
+	}
 	b, err := os.ReadFile(filepath.Join(procDir, "cpuinfo"))
 	if err != nil {
 		return ""

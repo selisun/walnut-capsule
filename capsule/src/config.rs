@@ -60,6 +60,12 @@ pub struct ScreenConfig {
     /// 时钟卡（本机时间）：默认关闭
     #[serde(default)]
     pub clock: bool,
+    /// 小屏接在哪一端：pc（本机渲染并占用设备）| nas（NAS 端驱动，本机不占用设备）。
+    ///
+    /// 设备插在 NAS 上时客户端无法自行判定（跨机器），只能由用户声明；
+    /// 选 nas 后本机不再打开串口、不再拉起 hetao-screen、不再推送快照，避免双端抢设备。
+    #[serde(default = "default_screen_position")]
+    pub position: String,
 }
 
 impl Default for ScreenConfig {
@@ -80,6 +86,7 @@ impl Default for ScreenConfig {
             storage: false,
             temp: false,
             clock: false,
+            position: default_screen_position(),
         }
     }
 }
@@ -95,14 +102,17 @@ pub const SCREEN_ORIENTATIONS: [&str; 4] =
     ["portrait", "portrait-flip", "landscape", "landscape-flip"];
 
 /// 小屏配色主题档位（与设置窗卡片顺序一致）：Dark / 白色双显 / Light / 黑色双显 /
-/// PulseCore 深色 / PulseCore 白色（后两个为官方皮肤，随安装包分发到用户主题目录）。
-pub const SCREEN_THEMES: [&str; 6] = [
+/// PulseCore 深色 / PulseCore 白色 / 月轮 / 云阶（后四个为图片底板主题，
+/// 随安装包分发到用户主题目录）。
+pub const SCREEN_THEMES: [&str; 8] = [
     "dark",
     "bignum-light",
     "light",
     "bignum-dark",
     "pulsecore-dark",
     "pulsecore-white",
+    "l2-rings",
+    "l3-masonry",
 ];
 
 /// 新装机器的小屏默认主题：官方 PulseCore 深色皮肤。
@@ -110,6 +120,12 @@ pub const DEFAULT_SCREEN_THEME: &str = "pulsecore-dark";
 
 /// 小屏刷新间隔档位（秒，与设置窗下拉框顺序一致）。
 pub const SCREEN_INTERVALS: [u32; 4] = [1, 2, 3, 5];
+
+/// 小屏接在哪一端（与设置窗分段顺序一致）：电脑端 / NAS 端。
+/// 选 NAS 端后本机让位：不开串口、不拉起小屏进程、不推送快照。
+pub const SCREEN_POSITION_PC: &str = "pc";
+pub const SCREEN_POSITION_NAS: &str = "nas";
+pub const SCREEN_POSITIONS: [&str; 2] = [SCREEN_POSITION_PC, SCREEN_POSITION_NAS];
 
 /// 小屏引擎（B-10）。兼容引擎（PowerShell）已下线，配置字段仅用于读取旧文件。
 pub const SCREEN_ENGINE_NATIVE: &str = "native";
@@ -374,6 +390,9 @@ fn default_screen_brightness() -> u8 {
 fn default_screen_engine() -> String {
     SCREEN_ENGINE_NATIVE.to_string()
 }
+fn default_screen_position() -> String {
+    SCREEN_POSITION_PC.to_string()
+}
 
 impl NasConfig {
     pub fn addr(&self) -> String {
@@ -439,6 +458,10 @@ fn migrate(cfg: &mut Config) {
     }
     if cfg.screen.engine != SCREEN_ENGINE_NATIVE {
         cfg.screen.engine = SCREEN_ENGINE_NATIVE.to_string();
+    }
+    // 手改配置写了未知取值时回落到「电脑端」，避免本机既不驱动也无人驱动
+    if !SCREEN_POSITIONS.contains(&cfg.screen.position.as_str()) {
+        cfg.screen.position = SCREEN_POSITION_PC.to_string();
     }
     cfg.screen.brightness = cfg.screen.brightness.clamp(10, 100);
 }
@@ -522,5 +545,30 @@ mod tests {
             migrate(&mut cfg);
             assert_eq!(cfg.screen.brightness, expected, "输入 {input}");
         }
+    }
+
+    #[test]
+    fn screen_position_defaults_to_pc() {
+        assert_eq!(Config::default().screen.position, SCREEN_POSITION_PC);
+    }
+
+    #[test]
+    fn old_config_without_position_loads_as_pc() {
+        // 老配置文件没有 position 字段：反序列化必须补默认值，不能拒载
+        let cfg: Config = toml::from_str("[screen]\nenabled = true\n").expect("解析旧配置");
+        assert_eq!(cfg.screen.position, SCREEN_POSITION_PC);
+    }
+
+    #[test]
+    fn unknown_position_falls_back_to_pc() {
+        let mut cfg = Config::default();
+        cfg.screen.position = "server".to_string();
+        migrate(&mut cfg);
+        assert_eq!(cfg.screen.position, SCREEN_POSITION_PC);
+
+        let mut cfg = Config::default();
+        cfg.screen.position = SCREEN_POSITION_NAS.to_string();
+        migrate(&mut cfg);
+        assert_eq!(cfg.screen.position, SCREEN_POSITION_NAS, "合法值不应被改写");
     }
 }

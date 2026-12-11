@@ -210,6 +210,8 @@ const PREVIEW_BIGNUM_LIGHT: &[u8] = include_bytes!("../assets/preview/bignum-lig
 const PREVIEW_BIGNUM_DARK: &[u8] = include_bytes!("../assets/preview/bignum-dark.png");
 const PREVIEW_PULSECORE_DARK: &[u8] = include_bytes!("../assets/preview/pulsecore-dark.png");
 const PREVIEW_PULSECORE_WHITE: &[u8] = include_bytes!("../assets/preview/pulsecore-white.png");
+const PREVIEW_L2_RINGS: &[u8] = include_bytes!("../assets/preview/l2-rings.png");
+const PREVIEW_L3_MASONRY: &[u8] = include_bytes!("../assets/preview/l3-masonry.png");
 
 /// RGBA 像素 → 32bpp 顶朝下 DIB（STATIC SS_BITMAP 直接贴图用）
 fn hbitmap_from_rgba(w: i32, h: i32, rgba: &[u8]) -> HBITMAP {
@@ -255,13 +257,15 @@ fn screen_preview_bitmaps() -> &'static [isize] {
     use std::sync::OnceLock;
     static B: OnceLock<Vec<isize>> = OnceLock::new();
     B.get_or_init(|| {
-        let sources: [&[u8]; 6] = [
+        let sources: [&[u8]; 8] = [
             PREVIEW_DARK,
             PREVIEW_BIGNUM_LIGHT,
             PREVIEW_LIGHT,
             PREVIEW_BIGNUM_DARK,
             PREVIEW_PULSECORE_DARK,
             PREVIEW_PULSECORE_WHITE,
+            PREVIEW_L2_RINGS,
+            PREVIEW_L3_MASONRY,
         ];
         sources
             .iter()
@@ -273,6 +277,28 @@ fn screen_preview_bitmaps() -> &'static [isize] {
             })
             .collect()
     })
+}
+
+/// 胶囊主题预览位图缓存（按主题 id，进程内只绘制一次）。
+fn capsule_theme_preview_bitmap(theme_id: &str) -> isize {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static C: OnceLock<Mutex<HashMap<String, isize>>> = OnceLock::new();
+    let cache = C.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&hbm) = guard.get(theme_id) {
+        return hbm;
+    }
+    let hbm = match crate::ui::theme_preview::capsule_theme_preview(
+        theme_id,
+        crate::ui::theme_preview::PREVIEW_W,
+        crate::ui::theme_preview::PREVIEW_H,
+    ) {
+        Some(pm) => hbitmap_from_rgba(pm.width() as i32, pm.height() as i32, pm.data()).0 as isize,
+        None => 0,
+    };
+    guard.insert(theme_id.to_string(), hbm);
+    hbm
 }
 
 /// 任务栏内三环窗口的尺寸（固定到任务栏时的收起态尺寸）。
@@ -334,6 +360,8 @@ pub fn run(config: Config) {
         let _ = RegisterClassW(&wc_rings);
     }
 
+    // 启动即按配置切调色板，避免第一帧先闪一下浅色
+    crate::ui::apply_capsule_theme(&config.capsule.theme);
     let shared = Arc::new(RwLock::new(SharedState::default()));
     {
         // 启动即把卡片开关同步给渲染侧（UI 线程与面板构建线程共用这一份）
@@ -350,7 +378,10 @@ pub fn run(config: Config) {
         sh.big = config.capsule.expand_big();
     }
     // B-10 P2：config 会被移交 AppState，先把 native 推送参数取出
-    let bridge_interval = config.screen.enabled.then_some(config.screen.interval);
+    // 选「NAS 端」时不推送：NAS 自己采集，本机推送没有意义
+    let bridge_interval = (config.screen.enabled
+        && config.screen.position != crate::config::SCREEN_POSITION_NAS)
+        .then_some(config.screen.interval);
     let (cmd_tx, cmd_rx) = channel::<SourceCmd>();
 
     let hwnd = create_window(instance, (initial_w(&config), CAPSULE_H));
@@ -393,8 +424,12 @@ pub fn run(config: Config) {
         settings_font: HFONT(null_mut()),
         about_title_font: HFONT(null_mut()),
         nav_icon_font: HFONT(null_mut()),
+        page_title_font: HFONT(null_mut()),
+        label_font: HFONT(null_mut()),
         settings_tab: 0,
         theme_scroll: 0,
+        capsule_theme_count: 0,
+        capsule_theme_scroll: 0,
         settings_items_collapsed: false,
         settings_hint_on: usize::MAX,
         last_seq: 0,
@@ -452,7 +487,10 @@ pub fn run(config: Config) {
         let _ = SetTimer(hwnd, IDT_FS, 500, None);
         // 小屏设备状态：1s 轮询一次 status.json，USB 拔出时弹托盘提示。
         let _ = SetTimer(hwnd, IDT_SCREEN_STATE, 1000, None);
+        // 版本检查：启动即查一次（后台线程），之后每 6 小时一次。
+        let _ = SetTimer(hwnd, IDT_UPDATE, UPDATE_INTERVAL_MS, None);
     }
+    crate::update::start_check();
 
     // 数据源在窗口首帧完成后再启动：配合入口处的 WSAStartup 串行预热，
     // 双重保证 winsock 首次连接不与窗口/合成器初始化并发（否则系统侧会
@@ -511,10 +549,18 @@ struct AppState {
     about_title_font: HFONT,
     /// 左侧导航用的图标字体（Segoe Fluent Icons / MDL2 Assets，窗口销毁时释放）
     nav_icon_font: HFONT,
-    /// 设置窗当前标签页（0 连接 / 1 胶囊 / 2 小屏），仅用于自绘标签按钮
+    /// 页头标题字体（18px / 600，窗口销毁时释放）
+    page_title_font: HFONT,
+    /// 卡片小标题字体（11px，窗口销毁时释放）
+    label_font: HFONT,
+    /// 设置窗当前标签页（0 连接 / 1 胶囊 / 2 胶囊主题 / 3 小屏 / 4 小屏主题 / 5 关于）
     settings_tab: usize,
     /// 主题页滚动偏移（像素，0 = 顶部）
     theme_scroll: i32,
+    /// 胶囊主题页卡片数量（= theme::options() 长度，WM_CREATE 时固定）
+    capsule_theme_count: usize,
+    /// 胶囊主题页滚动偏移（像素，0 = 顶部）
+    capsule_theme_scroll: i32,
     /// 小屏页「显示项目」是否已收起
     settings_items_collapsed: bool,
     /// 当前显示的说明气泡下标（HINT_COUNT = 未显示）
@@ -1281,15 +1327,120 @@ fn tray_notify(hwnd: HWND, title: &str, body: &str) {
     }
 }
 
+/// 发现新版本时弹一次托盘气泡（同一次运行只提醒一次）。
+fn poll_update_notice(state: &AppState) {
+    if let Some(rel) = crate::update::take_notice() {
+        tray_notify(
+            state.hwnd,
+            "发现新版本",
+            &format!(
+                "核桃胶囊 v{} 已发布，可在「设置 → 关于」查看并下载。",
+                rel.version
+            ),
+        );
+    }
+    // 应用内下载完成：设置窗开着就弹窗问一句，否则退回托盘气泡提醒
+    static DL_NOTIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let crate::update::DownloadState::Done(path) = crate::update::download_state() {
+        if !DL_NOTIFIED.swap(true, Ordering::SeqCst) {
+            if !state.settings_hwnd.is_invalid() {
+                let version = crate::update::available()
+                    .map(|r| r.version)
+                    .unwrap_or_default();
+                let msg: Vec<u16> = format!("新版本 v{version} 已下载完成，是否立即安装？")
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
+                let title: Vec<u16> = "核桃胶囊".encode_utf16().chain(Some(0)).collect();
+                let choice = unsafe {
+                    MessageBoxW(
+                        state.settings_hwnd,
+                        PCWSTR(msg.as_ptr()),
+                        PCWSTR(title.as_ptr()),
+                        MB_YESNO | MB_ICONQUESTION,
+                    )
+                };
+                if choice == IDYES {
+                    launch_downloaded_installer(state.settings_hwnd, &path);
+                }
+            } else {
+                tray_notify(
+                    state.hwnd,
+                    "新版本已下载",
+                    "安装包已下载，可在「设置 → 关于」点「立即安装」。",
+                );
+            }
+        }
+    }
+    // 设置窗打开时同步刷新关于页文字（下载进度 / 结果）
+    if !state.settings_hwnd.is_invalid() {
+        refresh_about_update(state.settings_hwnd);
+    }
+}
+
+/// 启动已下载的安装包；启动失败才回退到资源管理器选中文件。
+fn launch_downloaded_installer(hwnd: HWND, path: &std::path::Path) {
+    let path_w: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let launched = unsafe {
+        ShellExecuteW(
+            hwnd,
+            pcwstr("open"),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (launched.0 as isize) <= 32 {
+        let arg = format!("/select,\"{}\"", path.display());
+        let arg_w: Vec<u16> = arg.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let _ = ShellExecuteW(
+                hwnd,
+                pcwstr("open"),
+                pcwstr("explorer.exe"),
+                PCWSTR(arg_w.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+/// 刷新关于页的更新状态文字（设置窗未打开时静默跳过）。
+fn refresh_about_update(hwnd: HWND) {
+    let Ok(ctl) = (unsafe { GetDlgItem(hwnd, IDC_ABOUT_UPDATE as i32) }) else {
+        return;
+    };
+    let text = crate::update::display_text();
+    // 文本未变化时不动控件，避免定时器每拍重设导致闪烁
+    let mut buf = [0u16; 160];
+    let n = unsafe { GetWindowTextW(ctl, &mut buf) }.max(0) as usize;
+    if String::from_utf16_lossy(&buf[..n]) == text {
+        return;
+    }
+    let text_w: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let _ = SetWindowTextW(ctl, PCWSTR(text_w.as_ptr()));
+    }
+}
+
 /// 轮询小屏进程上报的设备状态；从“已连接”变为“未连接”时弹托盘提示。
+/// 选「NAS 端」时本机不碰设备，也不该报「小屏已断开」。
 fn poll_screen_device(state: &mut AppState) {
-    let cur = if state.config.screen.enabled {
+    let local = state.config.screen.enabled
+        && state.config.screen.position != crate::config::SCREEN_POSITION_NAS;
+    let cur = if local {
         crate::screen_native::device_connected()
     } else {
         None
     };
     let prev = std::mem::replace(&mut state.screen_device, cur);
-    if state.config.screen.enabled && prev == Some(true) && cur == Some(false) {
+    if local && prev == Some(true) && cur == Some(false) {
         tray_notify(
             state.hwnd,
             "小屏已断开",
@@ -1392,6 +1543,8 @@ const IDT_PIN: usize = 0x4A12;
 const IDT_FS: usize = 0x4A13;
 /// 小屏设备状态定时器 ID（1s 一次，轮询 status.json 并弹断开提示）
 const IDT_SCREEN_STATE: usize = 0x4A15;
+/// 版本检查定时器 ID（6 小时一次；启动时另立即检查一次）
+const IDT_UPDATE: usize = 0x4A16;
 /// 设置窗透明度的可调范围（千分比，1.0 = 100%）
 const OPACITY_MIN_PER_MILLE: u32 = 300;
 const OPACITY_MAX_PER_MILLE: u32 = 1000;
@@ -1477,6 +1630,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == IDT_SCREEN_STATE => {
             poll_screen_device(state);
+            poll_update_notice(state);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == IDT_UPDATE => {
+            crate::update::start_check();
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -3098,9 +3256,22 @@ const IDC_TEST_BUTTON: usize = 103;
 const IDC_TEST_RESULT: usize = 104;
 /// 点击面板外自动收起（默认开启）
 const IDC_CLICK_OUTSIDE_CHK: usize = 106;
-/// 主题 2 档单选（顺序同 config::THEMES：亮色 / 暗色）
-const IDC_THEME_BASE: usize = 150;
-const THEME_LABELS: [&str; 2] = ["亮色", "暗色"];
+/// 读胶囊主题卡片当前选中的主题 id（无选中回落 light）。
+fn read_capsule_theme(hwnd: HWND) -> String {
+    (0..crate::theme::options().len())
+        .find(|&pos| is_checked(hwnd, IDC_CAPTHEME_CARD_BASE + pos))
+        .and_then(crate::ui::theme_preview::theme_id_for_card)
+        .unwrap_or_else(|| "light".to_string())
+}
+
+/// 把胶囊主题卡片切到指定主题 id（找不到时回到第一张）。
+fn set_capsule_theme_cards(hwnd: HWND, theme_id: &str) {
+    let options = crate::theme::options();
+    let sel = options.iter().position(|(id, _)| id == theme_id);
+    for pos in 0..options.len() {
+        set_check_state(hwnd, IDC_CAPTHEME_CARD_BASE + pos, sel == Some(pos));
+    }
+}
 /// 两个分组小标题（只有它们用系统灰色绘制）
 const IDC_SEC_CONN: usize = 107;
 const IDC_SEC_CARDS: usize = 108;
@@ -3133,27 +3304,32 @@ const ORIENT_LABELS: [&str; 3] = ["自动", "横向", "竖向"];
 const STYLE_LABELS: [&str; 2] = ["小面板", "大面板"];
 /// 小屏方向档位（顺序同 config::SCREEN_ORIENTATIONS）
 const SCREEN_LABELS: [&str; 4] = ["竖屏", "竖屏翻转", "横屏", "横屏翻转"];
+/// 小屏接在哪一端（顺序同 config::SCREEN_POSITIONS）
+const SCREEN_POS_LABELS: [&str; 2] = ["电脑端", "NAS 端"];
 /// 显示模式档位（顺序同 config::SCREEN_MODES）
 const SCREEN_MODE_LABELS: [&str; 3] = ["胶囊模式", "三环模式", "机箱小屏模式"];
 /// 小屏主题档位（顺序同 config::SCREEN_THEMES）
-const SCREEN_THEME_LABELS: [&str; 6] = [
+const SCREEN_THEME_LABELS: [&str; 8] = [
     "Dark",
     "白色双显",
     "Light",
     "黑色双显",
     "PulseCore 深色",
     "PulseCore 白色",
+    "月轮",
+    "云阶",
 ];
-/// 主题页卡片的显示顺序（按 config::SCREEN_THEMES 下标），两列三行，每行一白一黑：
-/// 第一行 Light / Dark，第二行 白色双显 / 黑色双显，第三行 PulseCore 白色 / PulseCore 深色
-const THEME_CARD_ORDER: [usize; 6] = [2, 0, 1, 3, 5, 4];
+/// 主题页卡片的显示顺序（按 config::SCREEN_THEMES 下标），两列四行，每行一白一黑：
+/// 第一行 Light / Dark，第二行 白色双显 / 黑色双显，第三行 PulseCore 白色 / PulseCore 深色，
+/// 第四行 月轮 / 云阶（新拟态双主题，背景已烘焙、只填数值）。
+const THEME_CARD_ORDER: [usize; 8] = [2, 0, 1, 3, 5, 4, 6, 7];
 
 /// 小屏刷新频率档位（顺序同 config::SCREEN_INTERVALS）
 const SCREEN_REFRESH_LABELS: [&str; 4] = ["1 秒", "2 秒", "3 秒", "5 秒"];
 
-/// 顶部标签页按钮（连接 / 胶囊 / 小屏 / 小屏主题 / 关于，一次只显示一页）
+/// 顶部标签页按钮（连接 / 胶囊 / 胶囊主题 / 小屏 / 小屏主题 / 关于，一次只显示一页）
 const IDC_TAB_BASE: usize = 200;
-const TAB_LABELS: [&str; 5] = ["连接", "胶囊", "小屏", "小屏主题", "关于"];
+const TAB_LABELS: [&str; 6] = ["连接", "胶囊", "胶囊主题", "小屏", "小屏主题", "关于"];
 /// 连接页内的纯标签 / 分隔线：给了唯一 ID 才能在切页时按 ID 显隐
 const IDC_CONN_LBL_ADDR: usize = 210;
 const IDC_CONN_LBL_TOKEN: usize = 211;
@@ -3166,7 +3342,6 @@ const IDC_TOKEN_EYE: usize = 272;
 const EM_SETPASSWORDCHAR_MSG: u32 = 0x00CC;
 const EM_GETPASSWORDCHAR_MSG: u32 = 0x00D2;
 /// 胶囊页内的纯标签 / 分隔线
-const IDC_CAP_LBL_THEME: usize = 220;
 const IDC_CAP_LBL_OPACITY: usize = 221;
 const IDC_CAP_LBL_ORIENT: usize = 222;
 const IDC_CAP_LBL_STYLE: usize = 223;
@@ -3182,6 +3357,11 @@ const IDC_SCREEN_LBL_STATUS: usize = 246;
 const IDC_SCREEN_STATUS: usize = 247;
 /// 小屏主题页：4 张主题卡片
 const IDC_SCREEN_THEME_CARD_BASE: usize = 256;
+/// 胶囊主题页：小标题 / 滚动容器 / 滚动条 / 卡片（ID 按 theme::options() 顺序递增）
+const IDC_CAPTHEME_LBL: usize = 318;
+const IDC_CAPTHEME_VIEW: usize = 320;
+const IDC_CAPTHEME_SCROLL: usize = 321;
+const IDC_CAPTHEME_CARD_BASE: usize = 322;
 /// 关于页：logo / 应用名 / 版本号 / 作者
 const IDC_ABOUT_LOGO: usize = 280;
 const IDC_ABOUT_NAME: usize = 281;
@@ -3191,15 +3371,22 @@ const IDC_ABOUT_HINT: usize = 284;
 const IDC_ABOUT_BLOG: usize = 285;
 /// 关于页问题反馈 QQ 群
 const IDC_ABOUT_QQ: usize = 286;
+/// 关于页：更新状态（可点击：有新版本时打开下载页，失败时重试）
+const IDC_ABOUT_UPDATE: usize = 287;
+/// 关于页 2×2 卡片的小标题
+const IDC_ABOUT_LBL_UPDATE: usize = 314;
+const IDC_ABOUT_LBL_POSITION: usize = 315;
+const IDC_ABOUT_LBL_BLOG: usize = 316;
+const IDC_ABOUT_LBL_QQ: usize = 317;
 /// 关于页博客地址
 const ABOUT_BLOG_URL: &str = "https://blog.mzl.cc/";
-/// 小屏刷新频率：标题 + 下拉框
+/// 版本检查周期：6 小时（启动时另有一次立即检查）
+const UPDATE_INTERVAL_MS: u32 = 6 * 60 * 60 * 1000;
+/// 小屏刷新频率：标题 + 自绘选择框（点击弹出下拉菜单）
 const IDC_SCREEN_LBL_REFRESH: usize = 275;
-const IDC_SCREEN_REFRESH_COMBO: usize = 276;
-/// 组合框消息 / 通知码（windows crate 未导出时自己给值）
-const CB_ADDSTRING_MSG: u32 = 0x0143;
-const CB_GETCURSEL_MSG: u32 = 0x0147;
-const CB_SETCURSEL_MSG: u32 = 0x014E;
+const IDC_SCREEN_REFRESH_SELECT: usize = 276;
+/// 刷新频率下拉菜单项 ID 基址（弹出自绘菜单时用，避开控件 ID）
+const IDM_REFRESH_BASE: usize = 0x9100;
 /// 小屏开关：开启 / 关闭 / 重新连接
 const IDC_SCREEN_BTN_ON: usize = 266;
 const IDC_SCREEN_BTN_OFF: usize = 267;
@@ -3220,36 +3407,115 @@ const SETTINGS_CLIENT_H: i32 = 640;
 const SETTINGS_SIDEBAR_W: i32 = 176;
 const SETTINGS_PAD: i32 = 216;
 
-/// 设置窗配色：蓝 / 灰 / 白三色，克制、统一 8px 圆角。
+/// 设置窗配色（对齐设计稿：墨青主色 + 中性灰阶）。
 fn settings_rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(((b as u32) << 16) | ((g as u32) << 8) | r as u32)
 }
 fn set_side_bg() -> COLORREF {
-    settings_rgb(247, 248, 250)
+    settings_rgb(0xF8, 0xF9, 0xFB)
 }
 fn set_card_bg() -> COLORREF {
     settings_rgb(255, 255, 255)
 }
-/// 主色（开关开启 / 确定按钮 / 选中态）：墨青 #004040。
+/// 主色（开关开启 / 确定按钮 / 选中态）：墨青 #0B4F4A。
 fn set_teal() -> COLORREF {
-    settings_rgb(0x00, 0x40, 0x40)
+    settings_rgb(0x0B, 0x4F, 0x4A)
 }
 fn set_line() -> COLORREF {
-    settings_rgb(232, 235, 240)
+    settings_rgb(0xE6, 0xE9, 0xEE)
+}
+/// 更浅的分隔线 / 卡片内软边框 #F0F2F5。
+fn set_line_soft() -> COLORREF {
+    settings_rgb(0xF0, 0xF2, 0xF5)
 }
 fn set_text() -> COLORREF {
-    settings_rgb(31, 35, 41)
+    settings_rgb(0x1F, 0x29, 0x37)
+}
+/// 次级文字（导航未激活 / 值文本）#4B5563。
+fn set_text2() -> COLORREF {
+    settings_rgb(0x4B, 0x55, 0x63)
 }
 fn set_hint() -> COLORREF {
-    settings_rgb(122, 130, 142)
+    settings_rgb(0x6F, 0x79, 0x86)
 }
-/// 选中项浅墨青底（色阶 200，侧栏导航选中）
+/// 选中项浅墨青底 #E8F3F1（侧栏导航选中 / chip 选中）
 fn set_accent_soft() -> COLORREF {
-    settings_rgb(179, 215, 215)
+    settings_rgb(0xE8, 0xF3, 0xF1)
 }
-/// 悬停浅底（色阶 50，仅用于文字按钮 / 收起箭头的 hover）
+/// 悬停浅底 #EFF2F5
 fn set_hover_soft() -> COLORREF {
-    settings_rgb(239, 246, 246)
+    settings_rgb(0xEF, 0xF2, 0xF5)
+}
+
+/// 每页卡片外框（x, y, w, h）：白底 + 1px 边框 + 12px 圆角。
+fn settings_page_cards(page: usize) -> &'static [(i32, i32, i32, i32)] {
+    match page {
+        // 连接：服务器 / 界面
+        0 => &[(200, 72, 552, 152), (200, 230, 552, 168)],
+        // 胶囊：显示卡片 / 外观 / 行为
+        1 => &[
+            (200, 72, 552, 200),
+            (200, 280, 552, 180),
+            (200, 468, 552, 80),
+        ],
+        // 小屏：连接状态 / 方向与显示项目 / 刷新亮度等
+        3 => &[
+            (200, 76, 552, 92),
+            (200, 176, 552, 86),
+            (200, 270, 552, 174),
+        ],
+        // 关于：hero + 2×2
+        5 => &[
+            (200, 72, 552, 116),
+            (200, 200, 268, 88),
+            (484, 200, 268, 88),
+            (200, 300, 268, 88),
+            (484, 300, 268, 88),
+        ],
+        _ => &[],
+    }
+}
+
+/// 画当前页的卡片边框（白底卡片与白底内容区只靠边框区分）。
+fn settings_draw_cards(hdc: HDC, page: usize) {
+    let cards = settings_page_cards(page);
+    if cards.is_empty() {
+        return;
+    }
+    unsafe {
+        let pen = cached_pen("set_card_line", set_line());
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        for &(x, y, w, h) in cards {
+            let _ = RoundRect(hdc, x, y, x + w, y + h, 24, 24);
+        }
+        let _ = SelectObject(hdc, old_brush);
+        let _ = SelectObject(hdc, old_pen);
+    }
+}
+
+/// 侧栏品牌分隔线 + 底部页脚分隔线（随背景一起擦除重画）。
+fn settings_draw_chrome(hdc: HDC) {
+    unsafe {
+        let divider = RECT {
+            left: 16,
+            top: 128,
+            right: SETTINGS_SIDEBAR_W - 16,
+            bottom: 129,
+        };
+        let _ = FillRect(
+            hdc,
+            &divider,
+            cached_brush("set_line_soft", set_line_soft()),
+        );
+        let footer = RECT {
+            left: 200,
+            top: SETTINGS_CLIENT_H - 46,
+            right: SETTINGS_CLIENT_W - 8,
+            bottom: SETTINGS_CLIENT_H - 45,
+        };
+        let _ = FillRect(hdc, &footer, cached_brush("set_line_soft", set_line_soft()));
+    }
 }
 
 /// 侧栏 logo（不属于任何一页，切页时也常显）
@@ -3276,6 +3542,10 @@ const IDC_SCREEN_LBL_COLOR: usize = 304;
 const IDC_SCREEN_LBL_BRIGHT: usize = 305;
 /// 小屏页「亮度」下方的设备支持说明
 const IDC_SCREEN_LBL_SUPPORT: usize = 308;
+/// 小屏页「小屏接在」标题 / 电脑端·NAS 端两个选项 / 说明文字
+const IDC_SCREEN_LBL_POS: usize = 309;
+const IDC_SCREEN_POS_BASE: usize = 310;
+const IDC_SCREEN_LBL_POS_HINT: usize = 312;
 /// 主题页可滚动容器（子窗口，负责裁剪卡片）
 const IDC_THEME_VIEW: usize = 306;
 /// 主题页垂直滚动条
@@ -3284,7 +3554,7 @@ const IDC_THEME_SCROLL: usize = 307;
 const HINT_TEXTS: [&str; HINT_COUNT] = [
     "点“确定”后连接设置才会保存并立即生效",
     "勾选顺序即面板排列顺序（后勾的排到后面）；收起态不受影响",
-    "与胶囊面板的卡片开关相互独立。\n注意：PulseCore 深色 / 白色是固定版式，增减项目不会生效；白色双显 / 黑色双显不显示硬盘读写。\n显示项目至少保留 3 项。",
+    "与胶囊面板的卡片开关相互独立。\n注意：PulseCore 深色 / 白色、月轮、云阶是固定版式，增减项目不会生效；白色双显 / 黑色双显不显示硬盘读写。\n显示项目至少保留 3 项。",
     "选好后点“确定”保存，小屏下一帧生效。白色双显 / 黑色双显会同时显示 NAS 与电脑本机的信息",
     "配对令牌在 NAS 管理页可以查看和复制，粘贴到这里后点「测试连接」验证",
 ];
@@ -3296,6 +3566,8 @@ const IDC_CAP_SEP2: usize = 114;
 /// STATIC 图标样式 / 图标赋值消息（windows crate 未导出时自己给值）
 const SS_ICON_STYLE: u32 = 0x0003;
 const SS_CENTER_STYLE: u32 = 0x0001;
+/// 左对齐静态文本（SS_LEFT = 0）
+const SS_LEFT_STYLE: u32 = 0x0000;
 const SS_CENTERIMAGE_STYLE: u32 = 0x0200;
 /// SS_NOTIFY：静态控件被点击时给父窗口发 STN_CLICKED
 const SS_NOTIFY_STYLE: u32 = 0x0100;
@@ -3320,7 +3592,7 @@ const PAGE_CONN_IDS: [usize; 15] = [
     IDC_HINT_ICON_BASE,
     IDC_HINT_ICON_BASE + 4,
 ];
-const PAGE_CAP_IDS: [usize; 28] = [
+const PAGE_CAP_IDS: [usize; 25] = [
     IDC_SEC_CARDS,
     IDC_HINT_ICON_BASE + 1,
     IDC_CARDS_HINT,
@@ -3331,9 +3603,6 @@ const PAGE_CAP_IDS: [usize; 28] = [
     IDC_CARD_BASE + 4,
     IDC_CARD_BASE + 5,
     IDC_CAP_SEP1,
-    IDC_CAP_LBL_THEME,
-    IDC_THEME_BASE,
-    IDC_THEME_BASE + 1,
     IDC_CAP_LBL_OPACITY,
     IDC_OPACITY_SLIDER,
     IDC_OPACITY_VALUE,
@@ -3350,7 +3619,7 @@ const PAGE_CAP_IDS: [usize; 28] = [
     IDC_CAP_LBL_LOOK,
     IDC_CAP_LBL_BEHAVIOR,
 ];
-const PAGE_SCREEN_IDS: [usize; 25] = [
+const PAGE_SCREEN_IDS: [usize; 30] = [
     IDC_SCREEN_BTN_ON,
     IDC_SCREEN_BTN_OFF,
     IDC_SCREEN_LBL_STATUS,
@@ -3372,11 +3641,18 @@ const PAGE_SCREEN_IDS: [usize; 25] = [
     IDC_SCREEN_ITEM_BASE + 3,
     IDC_SCREEN_ITEM_BASE + 4,
     IDC_SCREEN_LBL_REFRESH,
-    IDC_SCREEN_REFRESH_COMBO,
+    IDC_SCREEN_REFRESH_SELECT,
     IDC_SCREEN_LBL_BRIGHT,
     IDC_BRIGHT_SLIDER,
     IDC_BRIGHT_VALUE,
+    IDC_SCREEN_LBL_SUPPORT,
+    IDC_SCREEN_LBL_POS,
+    IDC_SCREEN_POS_BASE,
+    IDC_SCREEN_POS_BASE + 1,
+    IDC_SCREEN_LBL_POS_HINT,
 ];
+/// 胶囊主题页：小标题 + 滚动容器 + 滚动条（卡片挂在容器里，随容器显隐）
+const PAGE_CAPTHEME_IDS: [usize; 3] = [IDC_CAPTHEME_LBL, IDC_CAPTHEME_VIEW, IDC_CAPTHEME_SCROLL];
 /// 小屏主题页：滚动容器 + 滚动条 + 6 张主题卡片 + 说明
 const PAGE_THEME_IDS: [usize; 10] = [
     IDC_SCREEN_LBL_COLOR,
@@ -3390,13 +3666,18 @@ const PAGE_THEME_IDS: [usize; 10] = [
     IDC_SCREEN_THEME_CARD_BASE + 5,
     IDC_HINT_ICON_BASE + 3,
 ];
-const PAGE_ABOUT_IDS: [usize; 6] = [
+const PAGE_ABOUT_IDS: [usize; 11] = [
     IDC_ABOUT_LOGO,
     IDC_ABOUT_NAME,
     IDC_ABOUT_VERSION,
+    IDC_ABOUT_UPDATE,
     IDC_ABOUT_HINT,
     IDC_ABOUT_BLOG,
     IDC_ABOUT_QQ,
+    IDC_ABOUT_LBL_UPDATE,
+    IDC_ABOUT_LBL_POSITION,
+    IDC_ABOUT_LBL_BLOG,
+    IDC_ABOUT_LBL_QQ,
 ];
 /// 按钮通知码 BN_CLICKED = 0（不依赖 crate 常量类型）
 const BN_CLICKED_CODE: u32 = 0;
@@ -3415,10 +3696,12 @@ fn is_switch_id(id: usize) -> bool {
 /// 分段控件：返回（组内第一颗 ID，档位数）。顺序与设置窗一致。
 fn segment_group(id: usize) -> Option<(usize, usize)> {
     match id {
-        i if (IDC_THEME_BASE..IDC_THEME_BASE + 2).contains(&i) => Some((IDC_THEME_BASE, 2)),
         i if (IDC_ORIENT_BASE..IDC_ORIENT_BASE + 3).contains(&i) => Some((IDC_ORIENT_BASE, 3)),
         i if (IDC_STYLE_BASE..IDC_STYLE_BASE + 2).contains(&i) => Some((IDC_STYLE_BASE, 2)),
         i if (IDC_SCREEN_BASE..IDC_SCREEN_BASE + 4).contains(&i) => Some((IDC_SCREEN_BASE, 4)),
+        i if (IDC_SCREEN_POS_BASE..IDC_SCREEN_POS_BASE + 2).contains(&i) => {
+            Some((IDC_SCREEN_POS_BASE, 2))
+        }
         i if (IDC_SCREEN_MODE_BASE..IDC_SCREEN_MODE_BASE + 3).contains(&i) => {
             Some((IDC_SCREEN_MODE_BASE, 3))
         }
@@ -3490,6 +3773,8 @@ fn open_settings(state: &mut AppState, anchor: SettingsAnchor) {
     state.settings_font = create_ui_font();
     state.about_title_font = create_about_title_font();
     state.nav_icon_font = create_nav_icon_font();
+    state.page_title_font = create_page_title_font();
+    state.label_font = create_label_font();
 
     // 按客户区尺寸反推窗口外框（客户区尺寸固定，标题栏/边框由系统加上）
     let mut frame = RECT {
@@ -3612,6 +3897,18 @@ fn open_settings(state: &mut AppState, anchor: SettingsAnchor) {
             }
             state.nav_icon_font = HFONT(null_mut());
         }
+        if !state.page_title_font.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(state.page_title_font.0));
+            }
+            state.page_title_font = HFONT(null_mut());
+        }
+        if !state.label_font.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(state.label_font.0));
+            }
+            state.label_font = HFONT(null_mut());
+        }
     }
     state.settings_hwnd = hwnd;
     if !hwnd.is_invalid() {
@@ -3670,8 +3967,23 @@ fn create_ui_font() -> HFONT {
     }
 }
 
-/// 页头大标题 / 关于页应用名：沿用系统 UI 字体家族，放大到 24px 并加粗。
+/// 页头大标题 / 关于页应用名：沿用系统 UI 字体家族，放大到 22px 并加粗。
 fn create_about_title_font() -> HFONT {
+    create_scaled_font(-22, 600)
+}
+
+/// 页头标题 18px / 600。
+fn create_page_title_font() -> HFONT {
+    create_scaled_font(-18, 600)
+}
+
+/// 卡片小标题 11px / 400。
+fn create_label_font() -> HFONT {
+    create_scaled_font(-11, 400)
+}
+
+/// 按系统 UI 字体家族创建指定像素高度与字重的字体。
+fn create_scaled_font(height: i32, weight: i32) -> HFONT {
     unsafe {
         let mut ncm: NONCLIENTMETRICSW = std::mem::zeroed();
         ncm.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
@@ -3686,8 +3998,8 @@ fn create_about_title_font() -> HFONT {
             return HFONT(null_mut());
         }
         let mut lf = ncm.lfMessageFont;
-        lf.lfHeight = -24;
-        lf.lfWeight = 700;
+        lf.lfHeight = height;
+        lf.lfWeight = weight;
         CreateFontIndirectW(&lf)
     }
 }
@@ -3704,16 +4016,32 @@ fn child_font(hwnd: HWND, font: HFONT) {
     }
 }
 
+/// 在设置窗里找控件：先直接查，再依次找两个滚动容器（主题卡片挂在容器里）。
+fn find_settings_ctl(hwnd: HWND, id: usize) -> Option<HWND> {
+    unsafe {
+        if let Ok(ctl) = GetDlgItem(hwnd, id as i32) {
+            if !ctl.is_invalid() {
+                return Some(ctl);
+            }
+        }
+        for view_id in [IDC_CAPTHEME_VIEW, IDC_THEME_VIEW] {
+            if let Ok(view) = GetDlgItem(hwnd, view_id as i32) {
+                if let Ok(ctl) = GetDlgItem(view, id as i32) {
+                    if !ctl.is_invalid() {
+                        return Some(ctl);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
 /// 读取复选 / 分段控件的勾选态（自绘控件用窗口属性存状态）。
 fn is_checked(hwnd: HWND, id: usize) -> bool {
-    unsafe {
-        // 主题卡片挂在滚动容器里，设置窗直接查不到，需要回退到容器。
-        let ctl = GetDlgItem(hwnd, id as i32)
-            .or_else(|_| {
-                GetDlgItem(hwnd, IDC_THEME_VIEW as i32).and_then(|view| GetDlgItem(view, id as i32))
-            })
-            .unwrap_or_default();
-        ctl_checked(ctl)
+    match find_settings_ctl(hwnd, id) {
+        Some(ctl) => ctl_checked(ctl),
+        None => false,
     }
 }
 
@@ -3741,11 +4069,7 @@ fn opacity_prop() -> PCWSTR {
 /// 设置勾选态（同时保留 BM_SETCHECK，键盘/辅助工具读到的状态也一致）。
 fn set_check_state(hwnd: HWND, id: usize, on: bool) {
     unsafe {
-        // 主题卡片在滚动容器里，直接 GetDlgItem 找不到，需要先落到容器上再找。
-        let ctl = GetDlgItem(hwnd, id as i32).or_else(|_| {
-            GetDlgItem(hwnd, IDC_THEME_VIEW as i32).and_then(|view| GetDlgItem(view, id as i32))
-        });
-        if let Ok(ctl) = ctl {
+        if let Some(ctl) = find_settings_ctl(hwnd, id) {
             let flag = if on {
                 1 as *mut c_void
             } else {
@@ -3857,23 +4181,28 @@ unsafe fn show_min_items_hint(hwnd: HWND) {
     );
 }
 
-/// 推送桥跟随开关：只有小屏启用时才推送快照，否则小屏只能显示「等待客户端」。
+/// 推送桥跟随开关：只有小屏启用且由本机驱动时才推送快照。
+/// 选「NAS 端」时 NAS 自己采集，本机推送没有意义，也避免误占用设备。
 fn sync_screen_bridge(
     shared: &std::sync::Arc<std::sync::RwLock<SharedState>>,
     cfg: &crate::config::ScreenConfig,
 ) {
-    if cfg.enabled {
+    if cfg.enabled && cfg.position != crate::config::SCREEN_POSITION_NAS {
         crate::screen_bridge::start(shared.clone(), cfg.interval);
     } else {
         crate::screen_bridge::stop();
     }
 }
 
-/// 拉起小屏进程并同步推送桥。
+/// 拉起小屏进程并同步推送桥。选「NAS 端」时本机让位，不拉起。
 fn start_screen_engine(
     shared: &std::sync::Arc<std::sync::RwLock<SharedState>>,
     cfg: &crate::config::ScreenConfig,
 ) {
+    if cfg.position == crate::config::SCREEN_POSITION_NAS {
+        stop_screen_engine();
+        return;
+    }
     crate::screen_native::stop();
     crate::screen_native::start(cfg);
     sync_screen_bridge(shared, cfg);
@@ -3889,19 +4218,27 @@ fn restart_native_screen(
     shared: &std::sync::Arc<std::sync::RwLock<SharedState>>,
     cfg: &crate::config::ScreenConfig,
 ) {
-    if cfg.enabled {
+    if cfg.enabled && cfg.position != crate::config::SCREEN_POSITION_NAS {
         crate::screen_native::stop();
         crate::screen_native::start(cfg);
         sync_screen_bridge(shared, cfg);
     }
 }
 
-/// 小屏刷新间隔（秒）：从下拉框当前选项映射到 config::SCREEN_INTERVALS。
+/// 小屏接在哪一端：电脑端 / NAS 端（分段控件，未选中时按电脑端处理）。
+fn read_screen_position(hwnd: HWND) -> String {
+    let idx = (0..SCREEN_POS_LABELS.len())
+        .find(|&i| is_checked(hwnd, IDC_SCREEN_POS_BASE + i))
+        .unwrap_or(0);
+    crate::config::SCREEN_POSITIONS[idx].to_string()
+}
+
+/// 小屏刷新间隔（秒）：选择框把当前档位存在 GWLP_USERDATA，读出来映射到 config::SCREEN_INTERVALS。
 fn read_screen_interval(hwnd: HWND) -> u32 {
-    let combo = unsafe { GetDlgItem(hwnd, IDC_SCREEN_REFRESH_COMBO as i32).unwrap_or_default() };
-    let sel = unsafe { SendMessageW(combo, CB_GETCURSEL_MSG, WPARAM(0), LPARAM(0)).0 };
-    let idx = if sel >= 0 {
-        (sel as usize).min(SCREEN_REFRESH_LABELS.len() - 1)
+    let sel = unsafe { GetDlgItem(hwnd, IDC_SCREEN_REFRESH_SELECT as i32) }.unwrap_or_default();
+    let raw = unsafe { GetWindowLongPtrW(sel, GWLP_USERDATA) };
+    let idx = if raw >= 0 {
+        (raw as usize).min(SCREEN_REFRESH_LABELS.len() - 1)
     } else {
         1
     };
@@ -3923,7 +4260,10 @@ struct SettingsDrawItem {
 }
 
 fn settings_update_screen_status(hwnd: HWND, cfg: &crate::config::ScreenConfig) {
-    let text = if !cfg.enabled {
+    let text = if cfg.position == crate::config::SCREEN_POSITION_NAS {
+        // 设备插在 NAS 上：本机不打开串口，状态不再看本机设备
+        "由 NAS 端驱动（本机不占用设备）"
+    } else if !cfg.enabled {
         "未启用"
     } else {
         match crate::screen_native::device_connected() {
@@ -4111,8 +4451,6 @@ fn fill_solid(pm: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, rgba: (u8, u8,
 const CTL_KIND_SWITCH: u8 = 0;
 const CTL_KIND_SEGMENT: u8 = 8;
 const CTL_KIND_CHEVRON: u8 = 16;
-/// 主题色卡：20/21 = 亮色未选/选中，22/23 = 暗色未选/选中
-const CTL_KIND_THEME: u8 = 20;
 /// 滑条滑块（透明底，需 AlphaBlend）
 const CTL_KIND_KNOB: u8 = 24;
 /// 小屏主题卡片底：28/29 = 未选中/选中
@@ -4145,14 +4483,14 @@ fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
                 round_rect_path(0.0, 0.0, fw, fh, fh / 2.0, fh / 2.0, fh / 2.0, fh / 2.0)
             {
                 let track = if on {
-                    (31, 127, 127, 255)
+                    (11, 79, 74, 255)
                 } else {
-                    (209, 213, 219, 255)
+                    (214, 219, 226, 255)
                 };
                 fill_solid(&mut pm, &p, track);
             }
-            let d = fh - 6.0;
-            let kx = if on { fw - 3.0 - d } else { 3.0 };
+            let d = fh - 4.0;
+            let kx = if on { fw - 2.0 - d } else { 2.0 };
             let mut pb = tiny_skia::PathBuilder::new();
             pb.push_circle(kx + d / 2.0, fh / 2.0, d / 2.0);
             if let Some(p) = pb.finish() {
@@ -4164,7 +4502,7 @@ fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
             let r = if k & 2 != 0 { fh / 2.0 } else { 0.0 };
             let rr = if k & 4 != 0 { fh / 2.0 } else { 0.0 };
             if let Some(p) = round_rect_path(0.0, 0.0, fw, fh, r, rr, rr, r) {
-                fill_solid(&mut pm, &p, (243, 244, 246, 255));
+                fill_solid(&mut pm, &p, (241, 243, 246, 255));
             }
             if checked {
                 let inner = 3.0;
@@ -4173,35 +4511,6 @@ fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
                 if let Some(p) = round_rect_path(inner, inner, iw, ih, ir, irr, irr, ir) {
                     fill_solid(&mut pm, &p, (255, 255, 255, 255));
                 }
-            }
-        }
-        k if (CTL_KIND_THEME..CTL_KIND_THEME + 4).contains(&k) => {
-            let dark = (k - CTL_KIND_THEME) & 2 != 0;
-            let checked = (k - CTL_KIND_THEME) & 1 != 0;
-            // 只有「暗色」被选中时才铺黑底；未选中一律白底
-            let dark_bg = dark && checked;
-            let bg = if dark_bg {
-                (30, 30, 35, 255)
-            } else {
-                (255, 255, 255, 255)
-            };
-            if let Some(p) = round_rect_path(1.0, 1.0, fw - 2.0, fh - 2.0, 9.0, 9.0, 9.0, 9.0) {
-                fill_solid(&mut pm, &p, bg);
-            }
-            let (bw, color) = if checked {
-                (2.0, (37, 99, 235, 255))
-            } else {
-                (1.0, (209, 213, 219, 255))
-            };
-            if let Some(p) = round_rect_path(1.5, 1.5, fw - 3.0, fh - 3.0, 8.0, 8.0, 8.0, 8.0) {
-                let mut paint = tiny_skia::Paint::default();
-                paint.set_color_rgba8(color.0, color.1, color.2, 255);
-                paint.anti_alias = true;
-                let stroke = tiny_skia::Stroke {
-                    width: bw,
-                    ..Default::default()
-                };
-                pm.stroke_path(&p, &paint, &stroke, tiny_skia::Transform::identity(), None);
             }
         }
         CTL_KIND_KNOB => {
@@ -4238,9 +4547,9 @@ fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
                 fill_solid(&mut pm, &p, (255, 255, 255, 255));
             }
             let (bw, color) = if checked {
-                (2.0, (0, 64, 64, 255))
+                (2.0, (11, 79, 74, 255))
             } else {
-                (1.0, (228, 231, 236, 255))
+                (1.0, (230, 233, 238, 255))
             };
             if let Some(p) = round_rect_path(1.5, 1.5, fw - 3.0, fh - 3.0, 10.0, 10.0, 10.0, 10.0) {
                 let mut paint = tiny_skia::Paint::default();
@@ -4258,7 +4567,7 @@ fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
             let mut pb = tiny_skia::PathBuilder::new();
             pb.push_circle(cx, cy, r);
             if let Some(p) = pb.finish() {
-                fill_solid(&mut pm, &p, (0, 64, 64, 255));
+                fill_solid(&mut pm, &p, (11, 79, 74, 255));
             }
             let mut pb = tiny_skia::PathBuilder::new();
             pb.move_to(cx - r * 0.45, cy);
@@ -4332,9 +4641,9 @@ fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
                 fill_solid(&mut pm, &p, (255, 255, 255, 255));
             }
             let (bw, color) = if checked {
-                (2.0, (0, 64, 64, 255))
+                (2.0, (11, 79, 74, 255))
             } else {
-                (1.0, (228, 231, 236, 255))
+                (1.0, (230, 233, 238, 255))
             };
             if let Some(p) = round_rect_path(1.5, 1.5, fw - 3.0, fh - 3.0, 8.0, 8.0, 8.0, 8.0) {
                 let mut paint = tiny_skia::Paint::default();
@@ -4649,8 +4958,13 @@ unsafe fn draw_mode_card(
 /// 小屏主题卡片：上图下名；选中时蓝框 + 名称右侧圆形对勾。
 const SCREEN_THEME_CARD_H: i32 = 176;
 const SCREEN_THEME_CARD_TOTAL_H: i32 = 202;
-/// 主题页滚动范围：3 行 × 216 + 单卡总高 202 − 可视高 486 = 148
-const THEME_SCROLL_MAX: i32 = 3 * 216 + SCREEN_THEME_CARD_TOTAL_H - 486;
+/// 卡片行距（两行卡片顶边之差）
+const SCREEN_THEME_CARD_SPACING: i32 = 216;
+/// 滚动容器的可视高度
+const THEME_VIEW_H: i32 = 486;
+/// 主题页滚动范围：4 行 × 216 + 单卡总高 202 − 可视高 486
+const THEME_SCROLL_MAX: i32 =
+    4 * SCREEN_THEME_CARD_SPACING + SCREEN_THEME_CARD_TOTAL_H - THEME_VIEW_H;
 /// 滚动条控件消息（windows crate 未导出 SetScrollPos/SetScrollRange 的便捷封装）
 const SBM_SETRANGE_MSG: u32 = 0x00E2;
 const SBM_SETPOS_MSG: u32 = 0x00E0;
@@ -4758,41 +5072,89 @@ unsafe fn draw_screen_theme_card(
     }
 }
 
-/// 主题色卡：亮色＝白底黑字，暗色＝黑底白字，选中加蓝色描边（参考图样式）。
-unsafe fn draw_theme_card(
+/// 胶囊主题卡片：画法与 `draw_screen_theme_card` 一致，预览换成本地绘制的位图。
+unsafe fn draw_capsule_theme_card(
     hdc: HDC,
     rc: RECT,
-    label: &str,
+    title: &str,
     checked: bool,
-    dark_card: bool,
+    theme_id: &str,
     font: HFONT,
 ) {
-    let mut kind = CTL_KIND_THEME;
-    if checked {
-        kind |= 1;
+    let card_w = rc.right - rc.left;
+    let kind = if checked {
+        CTL_KIND_CARD + 1
+    } else {
+        CTL_KIND_CARD
+    };
+    blit_ctl_bitmap(
+        hdc,
+        ctl_bitmap(card_w, SCREEN_THEME_CARD_H, kind),
+        rc.left,
+        rc.top,
+        card_w,
+        SCREEN_THEME_CARD_H,
+    );
+
+    let hbm = capsule_theme_preview_bitmap(theme_id);
+    if hbm != 0 {
+        let mem = CreateCompatibleDC(hdc);
+        if !mem.is_invalid() {
+            let old = SelectObject(mem, HGDIOBJ(hbm as *mut c_void));
+            let _ = SetStretchBltMode(hdc, HALFTONE);
+            let (dw, dh) = (96, 144);
+            let dx = rc.left + (card_w - dw) / 2;
+            let dy = rc.top + (SCREEN_THEME_CARD_H - dh) / 2;
+            let _ = StretchBlt(
+                hdc,
+                dx,
+                dy,
+                dw,
+                dh,
+                mem,
+                0,
+                0,
+                crate::ui::theme_preview::PREVIEW_W as i32,
+                crate::ui::theme_preview::PREVIEW_H as i32,
+                SRCCOPY,
+            );
+            let _ = SelectObject(mem, old);
+            let _ = DeleteDC(mem);
+        }
     }
-    if dark_card {
-        kind |= 2;
-    }
-    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-    blit_ctl_bitmap(hdc, ctl_bitmap(w, h, kind), rc.left, rc.top, w, h);
+
     if !font.is_invalid() {
         let _ = SelectObject(hdc, HGDIOBJ(font.0));
     }
     let _ = SetBkMode(hdc, TRANSPARENT);
-    // 只有「暗色 + 已选中」是黑底，文字才需要反白
-    let _ = SetTextColor(
-        hdc,
-        if dark_card && checked {
-            settings_rgb(245, 245, 247)
-        } else {
-            set_text()
-        },
-    );
-    let mut text: Vec<u16> = label.encode_utf16().collect();
-    let mut trc = rc;
-    let fmt = DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let _ = SetTextColor(hdc, if checked { set_text() } else { set_hint() });
+    let mut text: Vec<u16> = title.encode_utf16().collect();
+    let mut size = SIZE::default();
+    let _ = GetTextExtentPoint32W(hdc, &text, &mut size);
+    let tw = size.cx.max(0);
+    let check_w = if checked { 22 } else { 0 };
+    let center = (rc.left + rc.right) / 2;
+    let name_left = center - (tw + check_w) / 2;
+    let name_top = rc.top + SCREEN_THEME_CARD_H + 6;
+    let mut trc = RECT {
+        left: name_left,
+        top: name_top,
+        right: name_left + tw,
+        bottom: name_top + 20,
+    };
+    let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
     let _ = DrawTextW(hdc, &mut text, &mut trc, fmt);
+    if checked {
+        let d = 16;
+        blit_ctl_bitmap_alpha(
+            hdc,
+            ctl_bitmap_alpha(d, d, CTL_KIND_CHECK),
+            name_left + tw + 6,
+            name_top + (20 - d) / 2,
+            d,
+            d,
+        );
+    }
 }
 
 /// 透明度滑条：灰轨道 + 蓝色已选段 + 圆形滑块（无极）。
@@ -4966,6 +5328,108 @@ fn segment_corners(id: usize) -> (bool, bool) {
     }
 }
 
+/// 胶囊页卡片格：浅底小卡 + 左侧名称 + 右侧 30×18 小开关。
+unsafe fn draw_card_tile(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT) {
+    let _ = FillRect(hdc, &rc, cached_brush("set_card", set_card_bg()));
+    let bg = cached_brush("set_tile_bg", settings_rgb(0xFC, 0xFD, 0xFD));
+    let pen = cached_pen("set_tile_line", settings_rgb(0xE9, 0xEC, 0xF0));
+    let old_brush = SelectObject(hdc, HGDIOBJ(bg.0));
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = RoundRect(
+        hdc,
+        rc.left + 1,
+        rc.top + 1,
+        rc.right - 1,
+        rc.bottom - 1,
+        16,
+        16,
+    );
+    let _ = SelectObject(hdc, old_brush);
+    let _ = SelectObject(hdc, old_pen);
+
+    if !font.is_invalid() {
+        let _ = SelectObject(hdc, HGDIOBJ(font.0));
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, set_text());
+    let mut text: Vec<u16> = label.encode_utf16().collect();
+    let mut trc = RECT {
+        left: rc.left + 12,
+        top: rc.top,
+        right: rc.right - 42,
+        bottom: rc.bottom,
+    };
+    let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let _ = DrawTextW(hdc, &mut text, &mut trc, fmt);
+
+    let (tw, th) = (30, 18);
+    let left = rc.right - 8 - tw;
+    let top = rc.top + (rc.bottom - rc.top - th) / 2;
+    let kind = if on { 1 } else { CTL_KIND_SWITCH };
+    blit_ctl_bitmap(hdc, ctl_bitmap(tw, th, kind), left, top, tw, th);
+}
+
+/// 小屏「显示项目」chip：选中浅主色底 + 主色文字 + 右侧对勾。
+unsafe fn draw_chip(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT) {
+    let _ = FillRect(hdc, &rc, cached_brush("set_card", set_card_bg()));
+    let (bg, line) = if on {
+        (set_accent_soft(), settings_rgb(0xD3, 0xE6, 0xE2))
+    } else {
+        (set_card_bg(), set_line())
+    };
+    let brush = cached_brush(if on { "set_chip_on" } else { "set_chip_off" }, bg);
+    let pen = cached_pen(
+        if on {
+            "set_chip_line_on"
+        } else {
+            "set_chip_line"
+        },
+        line,
+    );
+    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = RoundRect(
+        hdc,
+        rc.left + 1,
+        rc.top + 1,
+        rc.right - 1,
+        rc.bottom - 1,
+        16,
+        16,
+    );
+    let _ = SelectObject(hdc, old_brush);
+    let _ = SelectObject(hdc, old_pen);
+
+    if !font.is_invalid() {
+        let _ = SelectObject(hdc, HGDIOBJ(font.0));
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, if on { set_teal() } else { set_text2() });
+    let mut text: Vec<u16> = label.encode_utf16().collect();
+    let mut trc = RECT {
+        left: rc.left + 12,
+        top: rc.top,
+        right: if on { rc.right - 30 } else { rc.right - 12 },
+        bottom: rc.bottom,
+    };
+    let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let _ = DrawTextW(hdc, &mut text, &mut trc, fmt);
+
+    if on {
+        let (cw, ch) = (14, 14);
+        let left = rc.right - 8 - cw;
+        let top = rc.top + (rc.bottom - rc.top - ch) / 2;
+        blit_ctl_bitmap_alpha(
+            hdc,
+            ctl_bitmap_alpha(cw, ch, CTL_KIND_CHECK),
+            left,
+            top,
+            cw,
+            ch,
+        );
+    }
+}
+
 /// 开关行：左侧标签 + 右侧 iOS 风格开关（整行可点）。
 unsafe fn draw_switch_row(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT) {
     if !font.is_invalid() {
@@ -4983,12 +5447,48 @@ unsafe fn draw_switch_row(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT
     let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
     let _ = DrawTextW(hdc, &mut text, &mut trc, fmt);
 
-    let tw = 44;
-    let th = 24;
+    let tw = 34;
+    let th = 20;
     let left = rc.right - 4 - tw;
     let top = rc.top + (rc.bottom - rc.top - th) / 2;
     let kind = if on { 1 } else { CTL_KIND_SWITCH };
     blit_ctl_bitmap(hdc, ctl_bitmap(tw, th, kind), left, top, tw, th);
+}
+
+/// 自绘「选择框」：扁平白底 + 细边 + 右侧向下箭头（小屏刷新频率）。
+unsafe fn draw_select(hdc: HDC, rc: RECT, label: &str, font: HFONT) {
+    let bg = cached_brush("set_select_bg", settings_rgb(0xFF, 0xFF, 0xFF));
+    let pen = cached_pen("set_select_line", settings_rgb(0xDD, 0xE2, 0xE8));
+    let old_brush = SelectObject(hdc, HGDIOBJ(bg.0));
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 16, 16);
+    let _ = SelectObject(hdc, old_brush);
+    let _ = SelectObject(hdc, old_pen);
+
+    if !font.is_invalid() {
+        let _ = SelectObject(hdc, HGDIOBJ(font.0));
+    }
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, set_text());
+    let mut text: Vec<u16> = label.encode_utf16().collect();
+    let mut trc = RECT {
+        left: rc.left + 12,
+        top: rc.top,
+        right: rc.right - 28,
+        bottom: rc.bottom,
+    };
+    let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+    let _ = DrawTextW(hdc, &mut text, &mut trc, fmt);
+
+    // 右侧向下箭头
+    let chev_pen = cached_pen("set_select_chev", settings_rgb(0x8B, 0x94, 0x9F));
+    let old_pen = SelectObject(hdc, HGDIOBJ(chev_pen.0));
+    let cx = rc.right - 18;
+    let cy = (rc.top + rc.bottom) / 2 - 1;
+    let _ = MoveToEx(hdc, cx - 5, cy - 2, None);
+    let _ = LineTo(hdc, cx, cy + 3);
+    let _ = LineTo(hdc, cx + 5, cy - 2);
+    let _ = SelectObject(hdc, old_pen);
 }
 
 /// 分段控件的一颗：灰底轨道 + 选中项白底小卡（参考图样式，抗锯齿）。
@@ -5007,7 +5507,7 @@ unsafe fn draw_segment(hdc: HDC, rc: RECT, label: &str, checked: bool, font: HFO
         let _ = SelectObject(hdc, HGDIOBJ(font.0));
     }
     let _ = SetBkMode(hdc, TRANSPARENT);
-    let _ = SetTextColor(hdc, set_text());
+    let _ = SetTextColor(hdc, if checked { set_teal() } else { set_text2() });
     let mut text: Vec<u16> = label.encode_utf16().collect();
     let mut trc = rc;
     let fmt = DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
@@ -5075,7 +5575,7 @@ unsafe fn draw_pill_icon(hdc: HDC, left: i32, top: i32, color: COLORREF) {
 }
 
 /// 左侧导航图标（Segoe 图标字体的码位）：地球 / 卡片 / 显示器 / 调色板 / 信息
-const NAV_ICONS: [u16; 5] = [0xE774, 0xE7B8, 0xE7F4, 0xE790, 0xE946];
+const NAV_ICONS: [u16; 6] = [0xE774, 0xE7B8, 0xE790, 0xE7F4, 0xE790, 0xE946];
 
 /// 导航图标字体：优先 Segoe Fluent Icons（Win11），回退 Segoe MDL2 Assets（Win10）。
 fn create_nav_icon_font() -> HFONT {
@@ -5122,11 +5622,13 @@ unsafe fn font_face_is(font: HFONT, want: &str) -> bool {
 }
 
 /// 「开启 / 关闭」按钮按小屏进程是否在跑切换可用态。
-fn settings_refresh_screen_buttons(hwnd: HWND) {
+/// 选「NAS 端」时本机不参与，开屏 / 重连一并禁用。
+fn settings_refresh_screen_buttons(hwnd: HWND, cfg: &crate::config::ScreenConfig) {
     let running = crate::screen_native::is_running();
+    let nas = cfg.position == crate::config::SCREEN_POSITION_NAS;
     unsafe {
         if let Ok(b) = GetDlgItem(hwnd, IDC_SCREEN_BTN_ON as i32) {
-            let _ = EnableWindow(b, !running);
+            let _ = EnableWindow(b, !running && !nas);
             let _ = InvalidateRect(b, None, TRUE);
         }
         if let Ok(b) = GetDlgItem(hwnd, IDC_SCREEN_BTN_OFF as i32) {
@@ -5134,7 +5636,7 @@ fn settings_refresh_screen_buttons(hwnd: HWND) {
             let _ = InvalidateRect(b, None, TRUE);
         }
         if let Ok(b) = GetDlgItem(hwnd, IDC_SCREEN_BTN_RE as i32) {
-            let _ = EnableWindow(b, running);
+            let _ = EnableWindow(b, running && !nas);
             let _ = InvalidateRect(b, None, TRUE);
         }
     }
@@ -5142,10 +5644,40 @@ fn settings_refresh_screen_buttons(hwnd: HWND) {
 
 /// 切页：只显示 `page` 那一页的控件，其余页整组隐藏。
 /// 覆盖静态标签、编辑框、复选框、单选钮与分隔线（都按 ID 定位）。
+/// 卡片小标题 / 说明行：统一切成 11px 小字（不逐处 WM_SETFONT）。
+const LABEL_FONT_IDS: [usize; 11] = [
+    IDC_SEC_CONN,
+    IDC_SEC_CARDS,
+    IDC_CONN_LBL_UI,
+    IDC_CAP_LBL_LOOK,
+    IDC_CAP_LBL_BEHAVIOR,
+    IDC_CAPTHEME_LBL,
+    IDC_CARDS_HINT,
+    IDC_ABOUT_LBL_UPDATE,
+    IDC_ABOUT_LBL_POSITION,
+    IDC_ABOUT_LBL_BLOG,
+    IDC_ABOUT_LBL_QQ,
+];
+
+fn apply_settings_label_fonts(hwnd: HWND, font: HFONT) {
+    if font.is_invalid() {
+        return;
+    }
+    for id in LABEL_FONT_IDS {
+        if let Ok(ctl) = unsafe { GetDlgItem(hwnd, id as i32) } {
+            if !ctl.is_invalid() {
+                let _ =
+                    unsafe { SendMessageW(ctl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1)) };
+            }
+        }
+    }
+}
+
 fn settings_show_page(hwnd: HWND, page: usize) {
-    let pages: [&[usize]; 5] = [
+    let pages: [&[usize]; 6] = [
         &PAGE_CONN_IDS,
         &PAGE_CAP_IDS,
+        &PAGE_CAPTHEME_IDS,
         &PAGE_SCREEN_IDS,
         &PAGE_THEME_IDS,
         &PAGE_ABOUT_IDS,
@@ -5164,11 +5696,11 @@ fn settings_show_page(hwnd: HWND, page: usize) {
     }
 }
 
-/// 页头：标题跟着页签走；「恢复默认」只在胶囊 / 小屏 / 小屏主题页出现。
+/// 页头：标题跟着页签走；「恢复默认」只在胶囊 / 胶囊主题 / 小屏 / 小屏主题页出现。
 fn settings_apply_page_header(hwnd: HWND, page: usize) {
     let title = TAB_LABELS.get(page).copied().unwrap_or(TAB_LABELS[0]);
     set_dlg_text(hwnd, IDC_PAGE_TITLE as i32, title);
-    let show_reset = page == 1 || page == 2 || page == 3;
+    let show_reset = matches!(page, 1 | 2 | 3 | 4);
     unsafe {
         if let Ok(btn) = GetDlgItem(hwnd, IDC_PAGE_RESET as i32) {
             let _ = ShowWindow(btn, if show_reset { SW_SHOW } else { SW_HIDE });
@@ -5359,7 +5891,7 @@ fn settings_apply_items_collapsed(hwnd: HWND, collapsed: bool, page_visible: boo
         let moving = [
             (IDC_SCREEN_SEP2, S0 + 180),
             (IDC_SCREEN_LBL_REFRESH, S0 + 196),
-            (IDC_SCREEN_REFRESH_COMBO, S0 + 190),
+            (IDC_SCREEN_REFRESH_SELECT, S0 + 190),
         ];
         let mut origin = POINT::default();
         let _ = ClientToScreen(hwnd, &mut origin);
@@ -5418,13 +5950,52 @@ fn apply_theme_scroll(state: &mut AppState, hwnd: HWND, offset: i32) {
     }
 }
 
+/// 胶囊主题页的滚动上限：按实际行数与卡片总高算，避免滚动到底后留大片空白。
+fn capsule_theme_scroll_max(count: usize) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    let rows = (count - 1) / 2 + 1;
+    (rows as i32 * SCREEN_THEME_CARD_SPACING + SCREEN_THEME_CARD_TOTAL_H - THEME_VIEW_H).max(0)
+}
+
+/// 应用胶囊主题页滚动偏移：移动容器里的卡片并同步滚动条位置。
+fn apply_capsule_theme_scroll(state: &mut AppState, hwnd: HWND, offset: i32) {
+    let off = offset.clamp(0, capsule_theme_scroll_max(state.capsule_theme_count));
+    state.capsule_theme_scroll = off;
+    unsafe {
+        let Ok(view) = GetDlgItem(hwnd, IDC_CAPTHEME_VIEW as i32) else {
+            return;
+        };
+        for pos in 0..state.capsule_theme_count {
+            let Ok(card) = GetDlgItem(view, (IDC_CAPTHEME_CARD_BASE + pos) as i32) else {
+                continue;
+            };
+            let x = 8 + (pos % 2) as i32 * 272;
+            let y = (pos / 2) as i32 * 216 - off;
+            let _ = SetWindowPos(
+                card,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOCOPYBITS,
+            );
+        }
+        let _ = InvalidateRect(view, None, TRUE);
+        if let Ok(sb) = GetDlgItem(hwnd, IDC_CAPTHEME_SCROLL as i32) {
+            let _ = SendMessageW(sb, SBM_SETPOS_MSG, WPARAM(off as usize), LPARAM(1));
+        }
+    }
+}
+
 /// 页头「恢复默认」：只改当前页的控件状态（胶囊页连主题 / 透明度一起即时预览）。
 fn settings_restore_defaults(state: &mut AppState, hwnd: HWND) {
     match state.settings_tab {
         1 => {
-            for i in 0..THEME_LABELS.len() {
-                set_check_state(hwnd, IDC_THEME_BASE + i, i == 0);
-            }
+            state.config.capsule.theme = crate::config::THEMES[0].to_string();
+            set_capsule_theme_cards(hwnd, crate::config::THEMES[0]);
             set_opacity_per_mille(hwnd, OPACITY_MAX_PER_MILLE);
             for i in 0..ORIENT_LABELS.len() {
                 set_check_state(hwnd, IDC_ORIENT_BASE + i, i == 0);
@@ -5447,21 +6018,30 @@ fn settings_restore_defaults(state: &mut AppState, hwnd: HWND) {
             apply_settings_preview(state, hwnd);
         }
         2 => {
+            state.config.capsule.theme = crate::config::THEMES[0].to_string();
+            set_capsule_theme_cards(hwnd, crate::config::THEMES[0]);
+            apply_settings_preview(state, hwnd);
+        }
+        3 => {
             for i in 0..SCREEN_LABELS.len() {
                 set_check_state(hwnd, IDC_SCREEN_BASE + i, i == 0);
+            }
+            for i in 0..SCREEN_POS_LABELS.len() {
+                set_check_state(hwnd, IDC_SCREEN_POS_BASE + i, i == 0);
             }
             let defaults = [true, true, true, true, true];
             for (i, on) in defaults.iter().enumerate() {
                 set_check_state(hwnd, IDC_SCREEN_ITEM_BASE + i, *on);
             }
             unsafe {
-                if let Ok(combo) = GetDlgItem(hwnd, IDC_SCREEN_REFRESH_COMBO as i32) {
-                    let _ = SendMessageW(combo, CB_SETCURSEL_MSG, WPARAM(1), LPARAM(0));
+                if let Ok(sel) = GetDlgItem(hwnd, IDC_SCREEN_REFRESH_SELECT as i32) {
+                    SetWindowLongPtrW(sel, GWLP_USERDATA, 1);
+                    let _ = InvalidateRect(sel, None, TRUE);
                 }
             }
             set_brightness_percent(hwnd, 50);
         }
-        3 => {
+        4 => {
             let default_theme = crate::config::DEFAULT_SCREEN_THEME.to_string();
             state.config.screen.theme = default_theme.clone();
             let idx = crate::config::SCREEN_THEMES
@@ -5480,11 +6060,10 @@ fn settings_restore_defaults(state: &mut AppState, hwnd: HWND) {
 /// 设置窗即时预览：把窗里当前选中的主题/透明度写进**内存**配置并立刻重绘，不写盘。
 /// 主题是"按主题构建面板"的，所以还要 bump_seq 让后台线程按新主题重建一份。
 fn apply_settings_preview(state: &mut AppState, hwnd: HWND) {
-    let theme_idx = (0..THEME_LABELS.len())
-        .find(|&i| is_checked(hwnd, IDC_THEME_BASE + i))
-        .unwrap_or(0);
-    state.config.capsule.theme = crate::config::THEMES[theme_idx].to_string();
+    state.config.capsule.theme = read_capsule_theme(hwnd);
     state.config.capsule.opacity = read_opacity(hwnd);
+    // 调色板即时生效：胶囊/三环下一帧就按新配色画
+    crate::ui::apply_capsule_theme(&state.config.capsule.theme);
     let dark = state.config.capsule.theme_dark();
     {
         let mut sh = match state.shared.write() {
@@ -5511,6 +6090,7 @@ fn screen_runtime_changed(
     a.enabled != b.enabled
         || a.orientation != b.orientation
         || a.theme != b.theme
+        || a.position != b.position
         || a.cpu != b.cpu
         || a.memory != b.memory
         || a.gpu != b.gpu
@@ -5521,6 +6101,24 @@ fn screen_runtime_changed(
         || a.clock != b.clock
 }
 
+/// 屏接在 NAS 时把设置下发过去。
+///
+/// NAS 收到后写入 `screen/config.toml` 并重启 `hetao-screen-nas`——
+/// 与电脑端「写本地配置 + 重启本地进程」同构。放后台线程执行：
+/// 下发要走网络且 NAS 会重启进程，不能阻塞设置窗口。
+fn push_screen_to_nas(cfg: &crate::config::Config) {
+    if !cfg.screen.enabled || cfg.screen.position != crate::config::SCREEN_POSITION_NAS {
+        return;
+    }
+    let nas = cfg.nas.clone();
+    let screen = cfg.screen.clone();
+    std::thread::spawn(move || {
+        if let Err(err) = crate::screen_remote::push(&nas, &screen) {
+            eprintln!("小屏设置下发到 NAS 失败：{err}");
+        }
+    });
+}
+
 /// 把设置窗里的开关 / 分段 / 卡片 / 小屏项目 / 刷新间隔写进配置，**立即落盘并生效**。
 /// 地址与令牌是文本输入，仍由「确定」提交。
 fn settings_commit_options(state: &mut AppState, hwnd: HWND) {
@@ -5528,10 +6126,7 @@ fn settings_commit_options(state: &mut AppState, hwnd: HWND) {
     let was_big = state.config.capsule.expand_big();
     let old_screen = state.config.screen.clone();
 
-    let theme_idx = (0..THEME_LABELS.len())
-        .find(|&i| is_checked(hwnd, IDC_THEME_BASE + i))
-        .unwrap_or(0);
-    state.config.capsule.theme = crate::config::THEMES[theme_idx].to_string();
+    state.config.capsule.theme = read_capsule_theme(hwnd);
     state.config.capsule.opacity = read_opacity(hwnd);
     state.config.capsule.click_outside_collapse = is_checked(hwnd, IDC_CLICK_OUTSIDE_CHK);
     state.config.capsule.hide_on_fullscreen = is_checked(hwnd, IDC_FS_CHK);
@@ -5579,6 +6174,7 @@ fn settings_commit_options(state: &mut AppState, hwnd: HWND) {
     state.config.screen.clock = false;
     state.config.screen.interval = read_screen_interval(hwnd);
     state.config.screen.brightness = brightness_percent(hwnd) as u8;
+    state.config.screen.position = read_screen_position(hwnd);
     // 展开样式只影响展开形态：切换时先收起，避免旧面板几何残留
     if was_big != state.config.capsule.expand_big() && state.view.expanded() {
         collapse(state);
@@ -5624,18 +6220,24 @@ fn settings_commit_options(state: &mut AppState, hwnd: HWND) {
 
     // 小屏配置变化：重启进程才会读取新配置（未启用时收掉残留进程）
     if screen_runtime_changed(&old_screen, &state.config.screen) {
-        if state.config.screen.enabled {
+        // 选「NAS 端」时本机让位：不拉起、不占用设备
+        if state.config.screen.enabled
+            && state.config.screen.position != crate::config::SCREEN_POSITION_NAS
+        {
             restart_native_screen(&state.shared, &state.config.screen);
         } else {
             stop_screen_engine();
+            // 屏接在 NAS：设置下发过去，由 NAS 落盘并重启自己的小屏进程
+            push_screen_to_nas(&state.config);
         }
         settings_update_screen_status(hwnd, &state.config.screen);
-        settings_refresh_screen_buttons(hwnd);
+        settings_refresh_screen_buttons(hwnd, &state.config.screen);
     } else if old_screen.interval != state.config.screen.interval
         || old_screen.brightness != state.config.screen.brightness
     {
         // 热更新项：只重写配置文件，小屏运行期自己重读，不重启进程（避免设备重新初始化闪屏）
         crate::screen_native::rewrite_config(&state.config.screen);
+        push_screen_to_nas(&state.config);
     }
 
     // "点击面板外自动收起"即时生效：面板正开着就立刻挂/撤全局鼠标钩子
@@ -5664,6 +6266,10 @@ fn settings_commit_options(state: &mut AppState, hwnd: HWND) {
         sh.big = state.config.capsule.expand_big();
         sh.bump_seq();
     }
+    // 主题配色即时切到渲染层（自定义主题不走暗色反相，靠调色板着色）
+    crate::ui::apply_capsule_theme(&state.config.capsule.theme);
+    // 任务栏三环是独立窗口，paint_frame 在固定态会提前返回，这里单独刷一次
+    rings_paint(state, true);
     if state.config.capsule.taskbar_pin != was_pinned {
         apply_taskbar_pin(state);
     } else {
@@ -5812,16 +6418,16 @@ fn settings_wndproc_impl(
                     TAB_LABELS[0],
                     WINDOW_STYLE(0),
                     PAD,
-                    18,
+                    16,
                     320,
-                    34,
+                    28,
                     IDC_PAGE_TITLE,
                 );
-                if !state.about_title_font.is_invalid() {
+                if !state.page_title_font.is_invalid() {
                     let _ = SendMessageW(
                         title,
                         WM_SETFONT,
-                        WPARAM(state.about_title_font.0 as usize),
+                        WPARAM(state.page_title_font.0 as usize),
                         LPARAM(1),
                     );
                 }
@@ -5850,7 +6456,7 @@ fn settings_wndproc_impl(
                 let btn_y = SETTINGS_CLIENT_H - 16 - 30;
 
                 // ---- 页一：连接 ----
-                let c0 = 80; // 连接页基准 y
+                let c0 = 86; // 连接页基准 y
                 mk_child(
                     "STATIC",
                     "服务器",
@@ -6002,7 +6608,7 @@ fn settings_wndproc_impl(
                 );
 
                 // ---- 页二：胶囊（显示卡片 + 外观 + 行为）----
-                let k0 = 80; // 胶囊页基准 y
+                let k0 = 88; // 胶囊页基准 y
                 mk_child(
                     "STATIC",
                     "显示卡片",
@@ -6024,16 +6630,17 @@ fn settings_wndproc_impl(
                     16,
                     IDC_HINT_ICON_BASE + 1,
                 );
+                // 3 列格子：图标 + 名称 + 右侧小开关（与设计稿一致）
                 for (i, label) in CARD_LABELS.iter().enumerate() {
-                    let col = (i % 2) as i32;
-                    let row = (i / 2) as i32;
+                    let col = (i % 3) as i32;
+                    let row = (i / 3) as i32;
                     mk_child(
                         "BUTTON",
                         label,
                         WINDOW_STYLE(BS_OWNERDRAW as u32),
-                        PAD + col * 258,
-                        k0 + 40 + row * 38,
-                        252,
+                        PAD + col * 178,
+                        k0 + 40 + row * 42,
+                        172,
                         36,
                         IDC_CARD_BASE + i,
                     );
@@ -6068,7 +6675,7 @@ fn settings_wndproc_impl(
                     1,
                     IDC_CAP_SEP1,
                 );
-                // 外观：主题 / 透明度 / 方向 / 展开样式（分段控件）
+                // 外观：透明度 / 方向 / 展开样式（分段控件）；主题选择在「胶囊主题」页
                 mk_child(
                     "STATIC",
                     "外观",
@@ -6079,36 +6686,6 @@ fn settings_wndproc_impl(
                     16,
                     IDC_CAP_LBL_LOOK,
                 );
-                mk_child(
-                    "STATIC",
-                    "主题",
-                    WINDOW_STYLE(0),
-                    PAD,
-                    k0 + 219,
-                    124,
-                    18,
-                    IDC_CAP_LBL_THEME,
-                );
-                let theme_w = [96, 96];
-                let mut theme_x = PAD + 132;
-                for (i, label) in THEME_LABELS.iter().enumerate() {
-                    mk_child(
-                        "BUTTON",
-                        label,
-                        WINDOW_STYLE(BS_OWNERDRAW as u32),
-                        theme_x,
-                        k0 + 212,
-                        theme_w[i],
-                        32,
-                        IDC_THEME_BASE + i,
-                    );
-                    theme_x += theme_w[i] + 6;
-                }
-                let theme_idx = crate::config::THEMES
-                    .iter()
-                    .position(|v| *v == state.config.capsule.theme)
-                    .unwrap_or(0);
-                set_check(IDC_THEME_BASE + theme_idx, true);
                 mk_child(
                     "STATIC",
                     "透明度",
@@ -6375,15 +6952,16 @@ fn settings_wndproc_impl(
                     state.config.screen.network,
                     state.config.screen.disk,
                 ];
+                // 5 个项目：单行 chip（选中为主色浅底 + 对勾）
                 for (i, label) in SCREEN_ITEM_LABELS.iter().enumerate() {
                     mk_child(
                         "BUTTON",
                         label,
                         WINDOW_STYLE(BS_OWNERDRAW as u32),
-                        PAD + i as i32 * 105,
+                        PAD + i as i32 * 102,
                         s0 + 130,
-                        105,
-                        34,
+                        96,
+                        30,
                         IDC_SCREEN_ITEM_BASE + i,
                     );
                     set_check(IDC_SCREEN_ITEM_BASE + i, screen_items[i]);
@@ -6414,31 +6992,17 @@ fn settings_wndproc_impl(
                     .iter()
                     .position(|v| *v == state.config.screen.interval)
                     .unwrap_or(1);
-                let refresh_combo = mk_child(
-                    "COMBOBOX",
+                let refresh_sel = mk_child(
+                    "BUTTON",
                     "",
-                    WINDOW_STYLE(CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0),
+                    WINDOW_STYLE(BS_OWNERDRAW as u32),
                     PAD + 88,
                     s0 + 190,
-                    92,
-                    160,
-                    IDC_SCREEN_REFRESH_COMBO,
+                    120,
+                    30,
+                    IDC_SCREEN_REFRESH_SELECT,
                 );
-                for label in SCREEN_REFRESH_LABELS.iter() {
-                    let wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
-                    let _ = SendMessageW(
-                        refresh_combo,
-                        CB_ADDSTRING_MSG,
-                        WPARAM(0),
-                        LPARAM(wide.as_ptr() as isize),
-                    );
-                }
-                let _ = SendMessageW(
-                    refresh_combo,
-                    CB_SETCURSEL_MSG,
-                    WPARAM(refresh_idx),
-                    LPARAM(0),
-                );
+                SetWindowLongPtrW(refresh_sel, GWLP_USERDATA, refresh_idx as isize);
                 // 亮度：无极滑条（10% ~ 100%），渲染端按百分比调暗整帧
                 mk_child(
                     "STATIC",
@@ -6488,9 +7052,111 @@ fn settings_wndproc_impl(
                     18,
                     IDC_SCREEN_LBL_SUPPORT,
                 );
-                settings_refresh_screen_buttons(hwnd);
+                // 小屏接在哪一端：设备插在 NAS 上时客户端无法自行判断（跨机器），
+                // 由用户声明；选 NAS 端后本机让位，避免两端抢同一个串口。
+                mk_child(
+                    "STATIC",
+                    "小屏接在",
+                    WINDOW_STYLE(0),
+                    PAD,
+                    s0 + 305,
+                    124,
+                    18,
+                    IDC_SCREEN_LBL_POS,
+                );
+                let pos_w = [82, 96];
+                let mut pos_x = PAD + 132;
+                for (i, label) in SCREEN_POS_LABELS.iter().enumerate() {
+                    mk_child(
+                        "BUTTON",
+                        label,
+                        WINDOW_STYLE(BS_OWNERDRAW as u32),
+                        pos_x,
+                        s0 + 298,
+                        pos_w[i],
+                        32,
+                        IDC_SCREEN_POS_BASE + i,
+                    );
+                    pos_x += pos_w[i];
+                }
+                let pos_idx = crate::config::SCREEN_POSITIONS
+                    .iter()
+                    .position(|v| *v == state.config.screen.position)
+                    .unwrap_or(0);
+                set_check(IDC_SCREEN_POS_BASE + pos_idx, true);
+                mk_child(
+                    "STATIC",
+                    "选「NAS 端」后本机不再占用屏幕（设备需插在 NAS 上）",
+                    WINDOW_STYLE(0),
+                    PAD,
+                    s0 + 334,
+                    528,
+                    18,
+                    IDC_SCREEN_LBL_POS_HINT,
+                );
+                settings_refresh_screen_buttons(hwnd, &state.config.screen);
 
-                // ---- 页四：小屏主题（2×2 卡片，选中蓝框 + 圆形对勾）----
+                // ---- 页三：胶囊主题（2 列滚动卡片，预览图按主题配色离屏绘制）----
+                mk_child(
+                    "STATIC",
+                    "胶囊配色",
+                    WINDOW_STYLE(0),
+                    PAD,
+                    78,
+                    100,
+                    18,
+                    IDC_CAPTHEME_LBL,
+                );
+                let cap_themes = crate::theme::options();
+                state.capsule_theme_count = cap_themes.len();
+                let cap_view = mk_child(
+                    "STATIC",
+                    "",
+                    WINDOW_STYLE(WS_CLIPCHILDREN.0),
+                    PAD - 8,
+                    96,
+                    544,
+                    486,
+                    IDC_CAPTHEME_VIEW,
+                );
+                let cap_sb = mk_child(
+                    "SCROLLBAR",
+                    "",
+                    WINDOW_STYLE(SBS_VERT as u32),
+                    752,
+                    96,
+                    16,
+                    486,
+                    IDC_CAPTHEME_SCROLL,
+                );
+                let _ = SendMessageW(
+                    cap_sb,
+                    SBM_SETRANGE_MSG,
+                    WPARAM(0),
+                    LPARAM(capsule_theme_scroll_max(cap_themes.len()) as isize),
+                );
+                // 两个滚动容器共用同一个子类化过程，原过程只记录一次。
+                let old_view_proc =
+                    SetWindowLongPtrW(cap_view, GWLP_WNDPROC, theme_view_proc as usize as isize);
+                if THEME_VIEW_PROC == 0 {
+                    THEME_VIEW_PROC = old_view_proc;
+                }
+                for (pos, (_, label)) in cap_themes.iter().enumerate() {
+                    let _ = mk_in(
+                        cap_view,
+                        "BUTTON",
+                        label,
+                        WINDOW_STYLE(BS_OWNERDRAW as u32),
+                        8 + (pos % 2) as i32 * 272,
+                        (pos / 2) as i32 * 216,
+                        256,
+                        SCREEN_THEME_CARD_TOTAL_H,
+                        IDC_CAPTHEME_CARD_BASE + pos,
+                    );
+                }
+                set_capsule_theme_cards(hwnd, &state.config.capsule.theme);
+
+                // ---- 页五：小屏主题（2×2 卡片，选中蓝框 + 圆形对勾）----
                 mk_child(
                     "STATIC",
                     "小屏配色",
@@ -6544,9 +7210,13 @@ fn settings_wndproc_impl(
                     WPARAM(0),
                     LPARAM(THEME_SCROLL_MAX as isize),
                 );
-                // 子类化容器：把卡片的绘制 / 点击 / 滚轮消息转回设置窗
-                THEME_VIEW_PROC =
+                // 子类化容器：把卡片的绘制 / 点击 / 滚轮消息转回设置窗。
+                // 胶囊主题页的容器已先记下原过程（同为 STATIC 过程），这里不覆盖。
+                let old_view_proc =
                     SetWindowLongPtrW(theme_view, GWLP_WNDPROC, theme_view_proc as usize as isize);
+                if THEME_VIEW_PROC == 0 {
+                    THEME_VIEW_PROC = old_view_proc;
+                }
                 for (pos, theme_pos) in THEME_CARD_ORDER.iter().enumerate() {
                     let _ = mk_in(
                         theme_view,
@@ -6565,18 +7235,18 @@ fn settings_wndproc_impl(
                     );
                 }
 
-                // ---- 页五：关于（logo + 名称 + 版本/作者 + 标语 + 博客）----
+                // ---- 页六：关于（hero + 2×2 信息卡片）----
                 let about_logo = mk_child(
                     "STATIC",
                     "",
                     WINDOW_STYLE(SS_ICON_STYLE | SS_CENTERIMAGE_STYLE),
-                    PAD + (CW - 96) / 2,
-                    92,
-                    96,
-                    96,
+                    224,
+                    98,
+                    64,
+                    64,
                     IDC_ABOUT_LOGO,
                 );
-                let about_icon = app_icon_at(96);
+                let about_icon = app_icon_at(64);
                 if !about_icon.is_invalid() {
                     let _ = SendMessageW(
                         about_logo,
@@ -6588,11 +7258,11 @@ fn settings_wndproc_impl(
                 let about_name = mk_child(
                     "STATIC",
                     "核桃胶囊",
-                    WINDOW_STYLE(SS_CENTER_STYLE),
-                    PAD,
-                    208,
-                    CW,
-                    34,
+                    WINDOW_STYLE(SS_LEFT_STYLE),
+                    304,
+                    90,
+                    420,
+                    32,
                     IDC_ABOUT_NAME,
                 );
                 if !state.about_title_font.is_invalid() {
@@ -6606,40 +7276,91 @@ fn settings_wndproc_impl(
                 mk_child(
                     "STATIC",
                     concat!("版本 ", env!("CARGO_PKG_VERSION"), "  ·  作者：蓝胖纸"),
-                    WINDOW_STYLE(SS_CENTER_STYLE),
-                    PAD,
-                    248,
-                    CW,
+                    WINDOW_STYLE(SS_LEFT_STYLE),
+                    304,
+                    126,
+                    420,
                     22,
                     IDC_ABOUT_VERSION,
+                );
+                // 2×2 卡片：更新状态 / 产品定位 / 官方博客 / 问题反馈
+                mk_child(
+                    "STATIC",
+                    "更新状态",
+                    WINDOW_STYLE(SS_LEFT_STYLE),
+                    216,
+                    212,
+                    236,
+                    16,
+                    IDC_ABOUT_LBL_UPDATE,
+                );
+                mk_child(
+                    "STATIC",
+                    &crate::update::display_text(),
+                    WINDOW_STYLE(SS_LEFT_STYLE | SS_NOTIFY_STYLE),
+                    216,
+                    236,
+                    236,
+                    40,
+                    IDC_ABOUT_UPDATE,
+                );
+                mk_child(
+                    "STATIC",
+                    "产品定位",
+                    WINDOW_STYLE(SS_LEFT_STYLE),
+                    500,
+                    212,
+                    236,
+                    16,
+                    IDC_ABOUT_LBL_POSITION,
                 );
                 mk_child(
                     "STATIC",
                     "让 NAS 状态一眼可见",
-                    WINDOW_STYLE(SS_CENTER_STYLE),
-                    PAD,
-                    288,
-                    CW,
-                    20,
+                    WINDOW_STYLE(SS_LEFT_STYLE),
+                    500,
+                    236,
+                    236,
+                    40,
                     IDC_ABOUT_HINT,
                 );
                 mk_child(
                     "STATIC",
+                    "官方博客",
+                    WINDOW_STYLE(SS_LEFT_STYLE),
+                    216,
+                    312,
+                    236,
+                    16,
+                    IDC_ABOUT_LBL_BLOG,
+                );
+                mk_child(
+                    "STATIC",
                     &format!("博客：{ABOUT_BLOG_URL}"),
-                    WINDOW_STYLE(SS_CENTER_STYLE | SS_NOTIFY_STYLE),
-                    PAD,
-                    324,
-                    CW,
+                    WINDOW_STYLE(SS_LEFT_STYLE | SS_NOTIFY_STYLE),
+                    216,
+                    336,
+                    236,
                     20,
                     IDC_ABOUT_BLOG,
                 );
                 mk_child(
                     "STATIC",
-                    "问题反馈 QQ 群：2153084440",
-                    WINDOW_STYLE(SS_CENTER_STYLE),
-                    PAD,
-                    358,
-                    CW,
+                    "问题反馈",
+                    WINDOW_STYLE(SS_LEFT_STYLE),
+                    500,
+                    312,
+                    236,
+                    16,
+                    IDC_ABOUT_LBL_QQ,
+                );
+                mk_child(
+                    "STATIC",
+                    "QQ 群：2153084440",
+                    WINDOW_STYLE(SS_LEFT_STYLE),
+                    500,
+                    336,
+                    236,
                     20,
                     IDC_ABOUT_QQ,
                 );
@@ -6682,6 +7403,7 @@ fn settings_wndproc_impl(
                 );
                 let _ = ShowWindow(tip, SW_HIDE);
 
+                apply_settings_label_fonts(hwnd, state.label_font);
                 // 建完控件先只显示当前页（连接），其余页隐藏
                 settings_show_page(hwnd, state.settings_tab);
                 settings_apply_page_header(hwnd, state.settings_tab);
@@ -6697,6 +7419,7 @@ fn settings_wndproc_impl(
             // 小屏连接状态：定时读脚本心跳刷新，切页时也立刻刷一次
             WM_TIMER if wparam.0 == IDT_SETTINGS_STATUS => {
                 settings_update_screen_status(hwnd, &state.config.screen);
+                refresh_about_update(hwnd);
                 LRESULT(0)
             }
             // 透明度滑条被拖动：即时预览（不写盘）；松手后由 WM_SETTINGS_OPACITY_DONE 落盘
@@ -6718,22 +7441,40 @@ fn settings_wndproc_impl(
             // 悬停说明图标：显示 / 收起气泡
             // 主题页滚动：拖滚动条 / 点箭头 / 滚轮
             WM_VSCROLL => {
-                if state.settings_tab == 3 {
-                    if let Ok(sb) = unsafe { GetDlgItem(hwnd, IDC_THEME_SCROLL as i32) } {
-                        let pos = unsafe {
-                            SendMessageW(sb, SBM_GETPOS_MSG, WPARAM(0), LPARAM(0)).0 as i32
-                        };
-                        apply_theme_scroll(state, hwnd, pos);
+                match state.settings_tab {
+                    2 => {
+                        if let Ok(sb) = unsafe { GetDlgItem(hwnd, IDC_CAPTHEME_SCROLL as i32) } {
+                            let pos = unsafe {
+                                SendMessageW(sb, SBM_GETPOS_MSG, WPARAM(0), LPARAM(0)).0 as i32
+                            };
+                            apply_capsule_theme_scroll(state, hwnd, pos);
+                        }
                     }
+                    4 => {
+                        if let Ok(sb) = unsafe { GetDlgItem(hwnd, IDC_THEME_SCROLL as i32) } {
+                            let pos = unsafe {
+                                SendMessageW(sb, SBM_GETPOS_MSG, WPARAM(0), LPARAM(0)).0 as i32
+                            };
+                            apply_theme_scroll(state, hwnd, pos);
+                        }
+                    }
+                    _ => {}
                 }
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
-                if state.settings_tab == 3 {
-                    let delta = ((wparam.0 >> 16) as i16) as i32;
-                    let step = if delta > 0 { -40 } else { 40 };
-                    let next = state.theme_scroll + step;
-                    apply_theme_scroll(state, hwnd, next);
+                let delta = ((wparam.0 >> 16) as i16) as i32;
+                let step = if delta > 0 { -40 } else { 40 };
+                match state.settings_tab {
+                    2 => {
+                        let next = state.capsule_theme_scroll + step;
+                        apply_capsule_theme_scroll(state, hwnd, next);
+                    }
+                    4 => {
+                        let next = state.theme_scroll + step;
+                        apply_theme_scroll(state, hwnd, next);
+                    }
+                    _ => {}
                 }
                 LRESULT(0)
             }
@@ -6764,6 +7505,8 @@ fn settings_wndproc_impl(
                     bottom: rc.bottom,
                 };
                 let _ = FillRect(hdc, &card, cached_brush("set_card", set_card_bg()));
+                settings_draw_cards(hdc, state.settings_tab);
+                settings_draw_chrome(hdc);
                 let line = RECT {
                     left: SETTINGS_SIDEBAR_W,
                     top: 0,
@@ -6788,17 +7531,22 @@ fn settings_wndproc_impl(
                     let _ = SetTextColor(hdc, color);
                     return LRESULT(cached_brush("set_side", set_side_bg()).0 as isize);
                 }
-                let is_link = same(IDC_ABOUT_BLOG);
+                let is_link = same(IDC_ABOUT_BLOG) || same(IDC_ABOUT_UPDATE);
                 let is_hint = same(IDC_SEC_CONN)
                     || same(IDC_SEC_CARDS)
                     || same(IDC_CONN_LBL_UI)
                     || same(IDC_CAP_LBL_LOOK)
                     || same(IDC_CAP_LBL_BEHAVIOR)
                     || same(IDC_SCREEN_LBL_COLOR)
+                    || same(IDC_CAPTHEME_LBL)
                     || same(IDC_CARDS_HINT)
                     || same(IDC_SCREEN_STATUS)
                     || same(IDC_ABOUT_VERSION)
-                    || same(IDC_ABOUT_HINT);
+                    || same(IDC_ABOUT_HINT)
+                    || same(IDC_ABOUT_LBL_UPDATE)
+                    || same(IDC_ABOUT_LBL_POSITION)
+                    || same(IDC_ABOUT_LBL_BLOG)
+                    || same(IDC_ABOUT_LBL_QQ);
                 let _ = SetTextColor(
                     hdc,
                     if is_link {
@@ -6849,6 +7597,18 @@ fn settings_wndproc_impl(
                     || id == IDC_SCREEN_SEP2
                 {
                     let _ = FillRect(dis.hdc, &rc, cached_brush("set_line", set_line()));
+                    return LRESULT(1);
+                }
+
+                // ---- 小屏刷新间隔自绘选择框 ----
+                if id == IDC_SCREEN_REFRESH_SELECT {
+                    let raw = GetWindowLongPtrW(dis._hwnd_item, GWLP_USERDATA);
+                    let idx = if raw >= 0 {
+                        (raw as usize).min(SCREEN_REFRESH_LABELS.len() - 1)
+                    } else {
+                        1
+                    };
+                    draw_select(dis.hdc, rc, SCREEN_REFRESH_LABELS[idx], state.settings_font);
                     return LRESULT(1);
                 }
 
@@ -6910,18 +7670,23 @@ fn settings_wndproc_impl(
                     return LRESULT(1);
                 }
 
-                // ---- 主题色卡（亮色白底 / 暗色黑底）----
-                if (IDC_THEME_BASE..IDC_THEME_BASE + 2).contains(&id) {
+                // ---- 胶囊主题卡片（动态数量）----
+                if (IDC_CAPTHEME_CARD_BASE..IDC_CAPTHEME_CARD_BASE + state.capsule_theme_count)
+                    .contains(&id)
+                {
                     let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
                     let mut buf = [0u16; 64];
                     let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
                     let label = String::from_utf16_lossy(&buf[..n]);
-                    draw_theme_card(
+                    let theme_id =
+                        crate::ui::theme_preview::theme_id_for_card(id - IDC_CAPTHEME_CARD_BASE)
+                            .unwrap_or_else(|| "light".to_string());
+                    draw_capsule_theme_card(
                         dis.hdc,
                         rc,
                         &label,
                         ctl_checked(dis._hwnd_item),
-                        id == IDC_THEME_BASE + 1,
+                        &theme_id,
                         state.settings_font,
                     );
                     return LRESULT(1);
@@ -6971,7 +7736,37 @@ fn settings_wndproc_impl(
                     return LRESULT(1);
                 }
 
-                // ---- 开关行（卡片 / 小屏显示项目 / 行为）----
+                // ---- 胶囊页卡片格（3 列）----
+                if (IDC_CARD_BASE..IDC_CARD_BASE + CARD_COUNT).contains(&id) {
+                    let mut buf = [0u16; 64];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    let label = String::from_utf16_lossy(&buf[..n]);
+                    draw_card_tile(
+                        dis.hdc,
+                        rc,
+                        &label,
+                        ctl_checked(dis._hwnd_item),
+                        state.settings_font,
+                    );
+                    return LRESULT(1);
+                }
+
+                // ---- 小屏显示项目 chip ----
+                if (IDC_SCREEN_ITEM_BASE..IDC_SCREEN_ITEM_BASE + SCREEN_ITEM_COUNT).contains(&id) {
+                    let mut buf = [0u16; 64];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    let label = String::from_utf16_lossy(&buf[..n]);
+                    draw_chip(
+                        dis.hdc,
+                        rc,
+                        &label,
+                        ctl_checked(dis._hwnd_item),
+                        state.settings_font,
+                    );
+                    return LRESULT(1);
+                }
+
+                // ---- 开关行（行为两项）----
                 if is_switch_id(id) {
                     let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
                     let mut buf = [0u16; 64];
@@ -7091,6 +7886,7 @@ fn settings_wndproc_impl(
                 let active = idx == state.settings_tab;
                 let _ = FillRect(dis.hdc, &rc, cached_brush("set_side", set_side_bg()));
                 if active {
+                    // 激活态：浅主色圆角底 + 左侧 3px 主色竖条（无描边）
                     let inner = RECT {
                         left: rc.left + 2,
                         top: rc.top + 2,
@@ -7101,8 +7897,7 @@ fn settings_wndproc_impl(
                         dis.hdc,
                         HGDIOBJ(cached_brush("set_accent_soft", set_accent_soft()).0),
                     );
-                    let old_pen =
-                        SelectObject(dis.hdc, HGDIOBJ(cached_pen("set_nav_pen", set_teal()).0));
+                    let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
                     let _ = RoundRect(
                         dis.hdc,
                         inner.left,
@@ -7114,9 +7909,22 @@ fn settings_wndproc_impl(
                     );
                     let _ = SelectObject(dis.hdc, old_brush);
                     let _ = SelectObject(dis.hdc, old_pen);
+
+                    let bar = RECT {
+                        left: rc.left + 6,
+                        top: rc.top + 10,
+                        right: rc.left + 9,
+                        bottom: rc.bottom - 10,
+                    };
+                    let old_brush =
+                        SelectObject(dis.hdc, HGDIOBJ(cached_brush("set_teal", set_teal()).0));
+                    let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
+                    let _ = RoundRect(dis.hdc, bar.left, bar.top, bar.right, bar.bottom, 6, 6);
+                    let _ = SelectObject(dis.hdc, old_brush);
+                    let _ = SelectObject(dis.hdc, old_pen);
                 }
                 let _ = SetBkMode(dis.hdc, TRANSPARENT);
-                let text_color = set_text();
+                let text_color = if active { set_teal() } else { set_text2() };
                 let _ = SetTextColor(dis.hdc, text_color);
                 // 文字前面画图标：胶囊用药丸形状，其余用图标字体里的字形
                 let has_icon = !state.nav_icon_font.is_invalid();
@@ -7151,6 +7959,19 @@ fn settings_wndproc_impl(
                 let fmt =
                     DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
                 let _ = DrawTextW(dis.hdc, &mut text, &mut text_rc, fmt);
+                // 有新版本时，在「关于」导航项右侧点一个红点角标（仅提示，不改变布局）
+                if idx == TAB_LABELS.len() - 1 && crate::update::available().is_some() {
+                    const DOT_R: i32 = 4;
+                    let cx = rc.right - 13;
+                    let cy = (rc.top + rc.bottom) / 2;
+                    let dot = cached_brush("update_dot", COLORREF(0x0000FF));
+                    let dot_pen = cached_pen("update_dot_pen", COLORREF(0x0000FF));
+                    let old_brush = SelectObject(dis.hdc, HGDIOBJ(dot.0));
+                    let old_pen = SelectObject(dis.hdc, HGDIOBJ(dot_pen.0));
+                    let _ = Ellipse(dis.hdc, cx - DOT_R, cy - DOT_R, cx + DOT_R, cy + DOT_R);
+                    let _ = SelectObject(dis.hdc, old_brush);
+                    let _ = SelectObject(dis.hdc, old_pen);
+                }
                 LRESULT(1)
             }
             WM_COMMAND => {
@@ -7211,9 +8032,9 @@ fn settings_wndproc_impl(
                     settings_hide_hint(state, hwnd);
                     settings_show_page(hwnd, page);
                     settings_apply_page_header(hwnd, page);
-                    settings_apply_items_collapsed(hwnd, state.settings_items_collapsed, page == 2);
+                    settings_apply_items_collapsed(hwnd, state.settings_items_collapsed, page == 3);
                     settings_update_screen_status(hwnd, &state.config.screen);
-                    settings_refresh_screen_buttons(hwnd);
+                    settings_refresh_screen_buttons(hwnd, &state.config.screen);
                     // 自绘标签按新选中项重画
                     for i in 0..TAB_LABELS.len() {
                         if let Ok(ctl) = GetDlgItem(hwnd, (IDC_TAB_BASE + i) as i32) {
@@ -7222,6 +8043,25 @@ fn settings_wndproc_impl(
                     }
                     // 整块客户区强制重绘：把上一页残留的自绘像素擦干净
                     let _ = InvalidateRect(hwnd, None, TRUE);
+                    return LRESULT(0);
+                }
+
+                // 关于页：点更新提示——有新版本打开下载页，否则重试检查
+                if code == BN_CLICKED_CODE && id as usize == IDC_ABOUT_UPDATE {
+                    match crate::update::available() {
+                        Some(_) => match crate::update::download_state() {
+                            // 已下载：直接启动安装包；启动失败才退回「打开所在文件夹」
+                            crate::update::DownloadState::Done(path) => {
+                                launch_downloaded_installer(hwnd, &path);
+                            }
+                            // 下载中：忽略重复点击
+                            crate::update::DownloadState::Downloading => {}
+                            // 未下载 / 上次失败：开始（或重试）应用内下载
+                            _ => crate::update::start_download(),
+                        },
+                        None => crate::update::start_check(),
+                    }
+                    refresh_about_update(hwnd);
                     return LRESULT(0);
                 }
 
@@ -7258,6 +8098,19 @@ fn settings_wndproc_impl(
                     return LRESULT(0);
                 }
 
+                // 胶囊主题卡片：点一张即切主题，其余取消选中，并立即生效
+                if code == BN_CLICKED_CODE
+                    && (IDC_CAPTHEME_CARD_BASE..IDC_CAPTHEME_CARD_BASE + state.capsule_theme_count)
+                        .contains(&(id as usize))
+                {
+                    let pos = id as usize - IDC_CAPTHEME_CARD_BASE;
+                    for i in 0..state.capsule_theme_count {
+                        set_check_state(hwnd, IDC_CAPTHEME_CARD_BASE + i, i == pos);
+                    }
+                    settings_commit_options(state, hwnd);
+                    return LRESULT(0);
+                }
+
                 // 小屏主题卡片：点一张即切主题，其余三张取消选中，并立即生效
                 if code == BN_CLICKED_CODE
                     && (IDC_SCREEN_THEME_CARD_BASE
@@ -7273,9 +8126,42 @@ fn settings_wndproc_impl(
                     return LRESULT(0);
                 }
 
-                // 「刷新间隔」下拉：选中即生效
-                if code == 1 && id as usize == IDC_SCREEN_REFRESH_COMBO {
-                    settings_commit_options(state, hwnd);
+                // 「刷新间隔」自绘选择框：点击弹出下拉菜单，选中即生效
+                if code == BN_CLICKED_CODE && id as usize == IDC_SCREEN_REFRESH_SELECT {
+                    let sel =
+                        GetDlgItem(hwnd, IDC_SCREEN_REFRESH_SELECT as i32).unwrap_or_default();
+                    let cur = GetWindowLongPtrW(sel, GWLP_USERDATA).max(0) as usize;
+                    let menu = CreatePopupMenu().unwrap();
+                    for (i, label) in SCREEN_REFRESH_LABELS.iter().enumerate() {
+                        let flags = MF_STRING | if i == cur { MF_CHECKED } else { MF_UNCHECKED };
+                        let _ = AppendMenuW(menu, flags, IDM_REFRESH_BASE + i, pcwstr(label));
+                    }
+                    // 菜单贴着选择框左下角弹出
+                    let mut rc = RECT::default();
+                    let mut pt = POINT::default();
+                    if GetWindowRect(sel, &mut rc).is_ok() {
+                        pt.x = rc.left;
+                        pt.y = rc.bottom;
+                    }
+                    let _ = SetForegroundWindow(hwnd);
+                    let picked = TrackPopupMenu(
+                        menu,
+                        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd,
+                        None,
+                    );
+                    let _ = DestroyMenu(menu);
+                    let cmd = picked.0 as usize;
+                    if (IDM_REFRESH_BASE..IDM_REFRESH_BASE + SCREEN_REFRESH_LABELS.len())
+                        .contains(&cmd)
+                    {
+                        SetWindowLongPtrW(sel, GWLP_USERDATA, (cmd - IDM_REFRESH_BASE) as isize);
+                        let _ = InvalidateRect(sel, None, TRUE);
+                        settings_commit_options(state, hwnd);
+                    }
                     return LRESULT(0);
                 }
 
@@ -7286,7 +8172,7 @@ fn settings_wndproc_impl(
                             state.config.screen.enabled = true;
                             start_screen_engine(&state.shared, &state.config.screen);
                             let _ = crate::config::save(&state.config);
-                            settings_refresh_screen_buttons(hwnd);
+                            settings_refresh_screen_buttons(hwnd, &state.config.screen);
                             settings_update_screen_status(hwnd, &state.config.screen);
                             return LRESULT(0);
                         }
@@ -7294,7 +8180,7 @@ fn settings_wndproc_impl(
                             state.config.screen.enabled = false;
                             stop_screen_engine();
                             let _ = crate::config::save(&state.config);
-                            settings_refresh_screen_buttons(hwnd);
+                            settings_refresh_screen_buttons(hwnd, &state.config.screen);
                             settings_update_screen_status(hwnd, &state.config.screen);
                             return LRESULT(0);
                         }
@@ -7303,7 +8189,7 @@ fn settings_wndproc_impl(
                             state.config.screen.enabled = true;
                             start_screen_engine(&state.shared, &state.config.screen);
                             let _ = crate::config::save(&state.config);
-                            settings_refresh_screen_buttons(hwnd);
+                            settings_refresh_screen_buttons(hwnd, &state.config.screen);
                             settings_update_screen_status(hwnd, &state.config.screen);
                             return LRESULT(0);
                         }
@@ -7426,6 +8312,14 @@ fn settings_wndproc_impl(
                 if !state.nav_icon_font.is_invalid() {
                     let _ = DeleteObject(HGDIOBJ(state.nav_icon_font.0));
                     state.nav_icon_font = HFONT(null_mut());
+                }
+                if !state.page_title_font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(state.page_title_font.0));
+                    state.page_title_font = HFONT(null_mut());
+                }
+                if !state.label_font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(state.label_font.0));
+                    state.label_font = HFONT(null_mut());
                 }
                 LRESULT(0)
             }

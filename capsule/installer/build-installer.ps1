@@ -73,6 +73,20 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $setupExe = Join-Path $scriptDir ("output\hetao-capsule-setup-{0}.exe" -f $issVersion)
+
+# 对外只发布一个安装器：自绘界面的 setup_ui 在编译期把刚产出的 core 内嵌进去，
+# 因此必须在 ISCC 之后再构建，复制时带上版本号作为交付文件名。
+Write-Host "Building installer UI (embeds core)..."
+& cargo build --release --bin setup_ui --manifest-path (Join-Path $capsuleDir "Cargo.toml")
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build failed for setup_ui"
+}
+$setupUi = Join-Path $capsuleDir "target\release\setup_ui.exe"
+if (-not (Test-Path -LiteralPath $setupUi)) {
+    throw "Missing setup_ui.exe: $setupUi"
+}
+Copy-Item -LiteralPath $setupUi -Destination $setupExe -Force
+
 if (-not (Test-Path -LiteralPath $setupExe)) {
     throw "Installer output missing: $setupExe"
 }

@@ -3,7 +3,9 @@
 //! 外部依赖通过 trait 注入，便于用 mock 做状态转移测试；生产实现位于本文件底部。
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use screen_adapter_api::{AdapterError, DeviceAdapter, DeviceInfo};
 use screen_core::{Frame, Orientation, ScreenProfile};
@@ -421,7 +423,7 @@ fn plan_frame(previous: Option<&Frame>, current: &Frame, calibration_due: bool) 
 
 /// 一次下发的实际结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SendOutcome {
+pub(crate) enum SendOutcome {
     Full,
     Partial,
     Skipped,
@@ -429,7 +431,7 @@ enum SendOutcome {
 }
 
 /// 按差分计划下发；适配器不支持子矩形时回退全帧。
-fn send_planned<A: DeviceAdapter + ?Sized>(
+pub(crate) fn send_planned<A: DeviceAdapter + ?Sized>(
     session: &mut DeviceSession<A>,
     frame: &Frame,
     plan: FrameSend,
@@ -475,7 +477,7 @@ const MIN_IDLE_MS: u64 = 1_000;
 
 /// 本拍剩余等待：扣掉发送/渲染已用时间，并受运行截止时间约束。
 /// 保证实际刷新周期等于 `tick_ms`，而不是「单帧传输耗时 + tick_ms」。
-fn tick_wait_ms(tick_ms: u64, spent_ms: u64, deadline: Option<i64>, now_ms: i64) -> u64 {
+pub(crate) fn tick_wait_ms(tick_ms: u64, spent_ms: u64, deadline: Option<i64>, now_ms: i64) -> u64 {
     let mut wait = tick_ms.saturating_sub(spent_ms).max(MIN_IDLE_MS);
     if let Some(deadline) = deadline {
         wait = wait.min((deadline - now_ms).max(1) as u64);
@@ -485,7 +487,7 @@ fn tick_wait_ms(tick_ms: u64, spent_ms: u64, deadline: Option<i64>, now_ms: i64)
 
 /// 清屏同步帧：物理分辨率全黑整帧（RGB565LE 全 0）。连接建立后先发它，
 /// 让设备把字节流对齐到帧头，吸收上一个进程可能残留的半帧字节。
-fn clear_frame(physical: &ScreenProfile) -> Option<Frame> {
+pub(crate) fn clear_frame(physical: &ScreenProfile) -> Option<Frame> {
     let len = (physical.width as usize) * (physical.height as usize) * 2;
     Frame::new(
         physical.width,

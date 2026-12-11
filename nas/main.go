@@ -27,11 +27,11 @@ const defaultPort = 8765
 
 // appVersion 仅作 TRIM_APPVER 缺失时的兜底显示，正常由 fpk 注入。
 // 需与 hetaocapsule/manifest 的 version 保持一致。
-const appVersion = "0.2.1"
+const appVersion = "0.2.3"
 
 // clientVersion 电脑端安装器版本，需与 capsule/installer/hetao-capsule.iss 的 AppVer 一致。
 // 版本策略：客户端与 fpk 各自独立计数——客户端每改一次递增；fpk 有改动也递增。
-const clientVersion = "0.3.13"
+const clientVersion = "0.3.23"
 
 func main() {
 	flagAddr := flag.String("addr", "", "监听地址（默认取安装时填写的端口，缺失回落 :8765）")
@@ -94,8 +94,18 @@ func main() {
 		}
 	}
 
-	// 局域网 TCP：仅数据 API（/health、/metrics、/ws），令牌鉴权。
-	srv := server.New(col, tok)
+	// 局域网 TCP：仅数据 API（/health、/metrics、/ws、/screen/config），令牌鉴权。
+	// appDest 为空（非 FPK 运行）时不提供小屏控制，接口返回 503。
+	screenDeps := server.ScreenDeps{}
+	if appDest != "" {
+		screenDeps = server.ScreenDeps{
+			BinaryPath: filepath.Join(appDest, "hetao-screen-nas"),
+			ConfigPath: filepath.Join(appDest, "screen", "config.toml"),
+			ThemeDir:   filepath.Join(appDest, "screen", "themes"),
+			StateDir:   stateDir,
+		}
+	}
+	srv := server.New(col, tok, screenDeps)
 	httpSrv := &http.Server{
 		Addr:              listenAddr,
 		Handler:           srv.Handler(),

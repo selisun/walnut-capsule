@@ -202,7 +202,7 @@ pub fn map_snapshot_with(
         vendor: c
             .vendor
             .as_deref()
-            .and_then(|v| vendor_tag(v, &["amd", "intel"])),
+            .and_then(|v| vendor_tag(v, &["amd", "intel", "arm"])),
         load_1m: c.load1.map(|v| v as f32),
         load_5m: c.load5.map(|v| v as f32),
         load_15m: c.load15.map(|v| v as f32),
@@ -815,6 +815,26 @@ mod tests {
         let mapped = map_snapshot(&src, true, 1, 0);
         assert!(mapped.metrics.cpu.expect("cpu").vendor.is_none());
         assert!(mapped.metrics.gpu.expect("gpu").vendor.is_none());
+
+        // ARM NAS：厂商必须透传，小屏据此一律选 ARM 专用底图
+        let src = data::Snapshot {
+            cpu: Some(data::Cpu {
+                usage: Some(1.0),
+                temp: None,
+                vendor: Some("ARM".to_string()),
+                load1: None,
+                load5: None,
+                load15: None,
+                load30: None,
+            }),
+            ..Default::default()
+        };
+        let mapped = map_snapshot(&src, true, 1, 0);
+        assert_eq!(
+            mapped.metrics.cpu.expect("cpu").vendor.as_deref(),
+            Some("arm"),
+            "ARM 厂商应转小写后透传"
+        );
     }
 
     #[test]
@@ -913,7 +933,11 @@ mod tests {
 
         let mapped = map_snapshot(&src, true, 1, 0);
         let gpu = mapped.metrics.gpu.expect("gpu");
-        assert_eq!(gpu.vendor.as_deref(), Some("nvidia"), "双显卡都正常时应选独显");
+        assert_eq!(
+            gpu.vendor.as_deref(),
+            Some("nvidia"),
+            "双显卡都正常时应选独显"
+        );
         assert_eq!(gpu.usage_pct, Some(40.0));
 
         // 独显驱动未就绪（只有品牌、没有数值）：选正在出数的核显

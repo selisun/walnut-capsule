@@ -17,7 +17,10 @@ use screen_render::{
     render_with_bg, render_with_metrics_bg, BackgroundImage, FontSpec, LegacyData,
 };
 use screen_theme::{load_dir, load_str, ThemeStore};
-use screen_transport_cdc::CdcTransport;
+#[cfg(windows)]
+use screen_transport_cdc::CdcTransport as SerialTransport;
+#[cfg(target_os = "linux")]
+use screen_transport_cdc::PosixSerialTransport as SerialTransport;
 
 use crate::brand;
 use crate::config::{Config, ConfigError};
@@ -84,6 +87,26 @@ pub enum AppState {
     Shutdown,
 }
 
+/// 跨帧复用的文字渲染器。
+///
+/// 每帧重建 `FreeTypeTextRenderer` 会执行 `FT_Init_FreeType` + `FT_New_Face`
+/// 并新建**空**字形缓存，等于每帧把所有字形重新光栅化一遍；
+/// NAS（aarch64）上实测这一项就占掉大部分渲染时间。
+struct CachedTextRenderer {
+    family: String,
+    size_px: f32,
+    weight: u16,
+    renderer: Box<dyn screen_render::TextRenderer>,
+}
+
+impl CachedTextRenderer {
+    fn matches(&self, spec: &FontSpec) -> bool {
+        self.family == spec.family
+            && (self.size_px - spec.size_px).abs() < 0.01
+            && self.weight == spec.weight
+    }
+}
+
 pub struct ScreenApp {
     config: Config,
     config_path: Option<PathBuf>,
@@ -100,6 +123,8 @@ pub struct ScreenApp {
     state: AppState,
     session: Option<DeviceSession<dyn DeviceAdapter>>,
     snapshot: Option<Snapshot>,
+    /// 文字渲染器缓存：字体族/字号/字重不变时跨帧复用（含字形 LRU 缓存）。
+    text_cache: std::cell::RefCell<Option<CachedTextRenderer>>,
 }
 
 impl ScreenApp {
@@ -179,6 +204,7 @@ impl ScreenApp {
             state: AppState::WaitingDevice,
             session: None,
             snapshot: None,
+            text_cache: std::cell::RefCell::new(None),
         })
     }
 
@@ -354,6 +380,31 @@ impl ScreenApp {
         self.ipc_state = ConnectionState::WaitingClient;
     }
 
+    /// 复用跨帧文字渲染器：字体族/字号/字重不变时连字形缓存一起复用。
+    /// 返回 `None` 表示渲染器不可用，调用方退回无文字路径。
+    fn with_text_renderer<R>(
+        &self,
+        spec: FontSpec,
+        draw: impl FnOnce(&mut dyn screen_render::TextRenderer) -> R,
+    ) -> Option<R> {
+        let mut cache = self.text_cache.borrow_mut();
+        let need_new = cache.as_ref().map_or(true, |c| !c.matches(&spec));
+        if need_new {
+            match create_text_renderer(&spec) {
+                Ok(renderer) => {
+                    *cache = Some(CachedTextRenderer {
+                        family: spec.family.clone(),
+                        size_px: spec.size_px,
+                        weight: spec.weight,
+                        renderer,
+                    });
+                }
+                Err(_) => *cache = None,
+            }
+        }
+        cache.as_mut().map(|cached| draw(cached.renderer.as_mut()))
+    }
+
     /// 无设备时的渲染自检：使用指定 Profile 生成布局并渲染空卡片（不含任何指标数据）。
     pub fn render_probe(&self, profile: &ScreenProfile) -> Result<FrameBuffer, AppError> {
         let template = match screen_layout::TemplateKind::from_override(
@@ -442,29 +493,20 @@ impl ScreenApp {
         if self.current_theme.render.is_some() {
             let data = legacy_data(snapshot);
             let visible = &self.config.components.visible;
-            let set = create_text_renderer(&FontSpec {
+            let spec = FontSpec {
                 family: self.current_theme.typography.family.clone(),
                 // 旧版四主题字号跨度大（11~48px），按 32px 取字形轮廓再缩放，大字更细腻
                 size_px: 32.0,
                 weight: theme_weight(&self.current_theme),
+            };
+            let theme = &self.current_theme;
+            let bg = self.background_image.as_ref();
+            let drawn = self.with_text_renderer(spec, |renderer| {
+                render_legacy_bg(&plan.logical, theme, &data, visible, Some(renderer), bg)
             });
-            let logical = match set {
-                Ok(mut renderer) => render_legacy_bg(
-                    &plan.logical,
-                    &self.current_theme,
-                    &data,
-                    visible,
-                    Some(renderer.as_mut()),
-                    self.background_image.as_ref(),
-                ),
-                Err(_) => render_legacy_bg(
-                    &plan.logical,
-                    &self.current_theme,
-                    &data,
-                    visible,
-                    None,
-                    self.background_image.as_ref(),
-                ),
+            let logical = match drawn {
+                Some(result) => result,
+                None => render_legacy_bg(&plan.logical, theme, &data, visible, None, bg),
             }
             .map_err(|e| AppError::State(e.to_string()))?;
             return finish_frame(
@@ -494,27 +536,19 @@ impl ScreenApp {
                 .map_err(|e| AppError::State(e.to_string()))?
         };
 
-        let logical = match create_text_renderer(&FontSpec {
+        let spec = FontSpec {
             family: self.current_theme.typography.family.clone(),
             size_px: tree.font_px,
             weight: theme_weight(&self.current_theme),
-        }) {
-            Ok(mut renderer) => render_with_metrics_bg(
-                &plan.logical,
-                &self.current_theme,
-                &tree,
-                &bound,
-                Some(renderer.as_mut()),
-                self.background_image.as_ref(),
-            ),
-            Err(_) => render_with_metrics_bg(
-                &plan.logical,
-                &self.current_theme,
-                &tree,
-                &bound,
-                None,
-                self.background_image.as_ref(),
-            ),
+        };
+        let theme = &self.current_theme;
+        let bg = self.background_image.as_ref();
+        let drawn = self.with_text_renderer(spec, |renderer| {
+            render_with_metrics_bg(&plan.logical, theme, &tree, &bound, Some(renderer), bg)
+        });
+        let logical = match drawn {
+            Some(result) => result,
+            None => render_with_metrics_bg(&plan.logical, theme, &tree, &bound, None, bg),
         }
         .map_err(|e| AppError::State(e.to_string()))?;
         finish_frame(
@@ -533,25 +567,19 @@ impl ScreenApp {
     ) -> Result<Frame, AppError> {
         let direction = self.direction(physical)?;
         let plan = direction.plan(physical, Some(&self.config.display.layout_template))?;
-        let logical = match create_text_renderer(&FontSpec {
+        let spec = FontSpec {
             family: self.current_theme.typography.family.clone(),
             size_px: (plan.logical.short_edge as f32 * 0.08).max(14.0),
             weight: theme_weight(&self.current_theme),
-        }) {
-            Ok(mut renderer) => render_notice_bg(
-                &plan.logical,
-                &self.current_theme,
-                notice,
-                Some(renderer.as_mut()),
-                self.background_image.as_ref(),
-            ),
-            Err(_) => render_notice_bg(
-                &plan.logical,
-                &self.current_theme,
-                notice,
-                None,
-                self.background_image.as_ref(),
-            ),
+        };
+        let theme = &self.current_theme;
+        let bg = self.background_image.as_ref();
+        let drawn = self.with_text_renderer(spec, |renderer| {
+            render_notice_bg(&plan.logical, theme, notice, Some(renderer), bg)
+        });
+        let logical = match drawn {
+            Some(result) => result,
+            None => render_notice_bg(&plan.logical, theme, notice, None, bg),
         }
         .map_err(|e| AppError::State(e.to_string()))?;
         let logical = direction
@@ -613,7 +641,8 @@ impl ScreenApp {
         if self.session.is_some() {
             return Err(AppError::State("设备 Session 已存在，拒绝重复打开".into()));
         }
-        let adapter: Box<dyn DeviceAdapter> = Box::new(TurzxCdcAdapter::new(CdcTransport::new()));
+        let adapter: Box<dyn DeviceAdapter> =
+            Box::new(TurzxCdcAdapter::new(SerialTransport::new()));
         let session =
             DeviceSession::connect(adapter, device).map_err(|e| AppError::State(e.to_string()))?;
         self.session = Some(session);
@@ -811,20 +840,31 @@ fn theme_weight(theme: &ThemeConfig) -> u16 {
         .clamp(100, 900)
 }
 
-/// 按方向 + 品牌选背景图：优先 `{orientation}-{cpu}-{gpu}`，再 `{cpu}-{gpu}`，最后 `image`。
+/// 按方向 + 品牌选背景图：`{orientation}-{brand}` → `{brand}` → 同方向任意变体 → `image`。
+///
+/// 最后一步「同方向任意变体」是为了避免竖屏帧贴到横屏图：`cover` 裁切会让版式整体错位。
 fn pick_background_file<'a>(
     theme: &'a ThemeConfig,
     orientation: &str,
     brand_key: &str,
 ) -> Option<&'a str> {
     let oriented = format!("{orientation}-{brand_key}");
-    theme
+    if let Some(path) = theme.background.variants.get(&oriented) {
+        return Some(path.as_str());
+    }
+    if let Some(path) = theme.background.variants.get(brand_key) {
+        return Some(path.as_str());
+    }
+    let prefix = format!("{orientation}-");
+    if let Some((_, path)) = theme
         .background
         .variants
-        .get(&oriented)
-        .or_else(|| theme.background.variants.get(brand_key))
-        .map(String::as_str)
-        .or(theme.background.image.as_deref())
+        .iter()
+        .find(|(key, _)| key.starts_with(&prefix))
+    {
+        return Some(path.as_str());
+    }
+    theme.background.image.as_deref()
 }
 
 /// 加载主题背景图。内置主题不携带图片资源；用户主题从 `<config 目录>/themes/` 读取 PNG。
@@ -863,12 +903,24 @@ fn load_background_image(
 }
 
 pub fn default_config_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|base| {
-        PathBuf::from(base)
-            .join("hetao-capsule")
-            .join("screen")
-            .join("config.toml")
-    })
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(|base| {
+            PathBuf::from(base)
+                .join("hetao-capsule")
+                .join("screen")
+                .join("config.toml")
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // NAS 端：配置与 themes/ 随 FPK 部署在固定目录，可用 `--config` 覆盖
+        Some(PathBuf::from("/etc/hetao-capsule/screen/config.toml"))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -946,6 +998,45 @@ mod tests {
             pick_background_file(&theme, "portrait", "intel-intel"),
             Some("base.png"),
             "未命中时应回退到 background.image"
+        );
+    }
+
+    #[test]
+    fn missing_brand_falls_back_to_same_orientation() {
+        let json = r##"{
+          "schema": "hetao.theme/1",
+          "id": "orient-fallback",
+          "name": "同方向回退",
+          "version": "1.0.0",
+          "palette": {
+            "bg": "#000000", "card": "#000000", "text": "#FFFFFF",
+            "dim": "#888888", "accent": "#00FF00", "warn": "#FFAA00", "danger": "#FF0000"
+          },
+          "typography": { "family": "Microsoft YaHei", "base_px": 18, "scale": 1.0, "weights": {} },
+          "background": {
+            "image": "l.png",
+            "variants": {
+              "portrait-intel-intel": "p.png",
+              "landscape-intel-intel": "l.png"
+            },
+            "fit": "cover", "anchor": "center", "dim": 0.0, "fallback_color": "#000000"
+          },
+          "resources": [
+            { "path": "p.png", "kind": "image", "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" },
+            { "path": "l.png", "kind": "image", "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }
+          ],
+          "components": { "visible": ["cpu"], "styles": {} },
+          "layout": { "template": "auto" }
+        }"##;
+        let theme = screen_theme::load_str(json).expect("主题应通过校验");
+        // 品牌键缺失时同方向变体优先于默认图，避免竖屏帧贴到横屏图被裁切错位
+        assert_eq!(
+            pick_background_file(&theme, "portrait", "arm"),
+            Some("p.png")
+        );
+        assert_eq!(
+            pick_background_file(&theme, "landscape", "arm"),
+            Some("l.png")
         );
     }
 

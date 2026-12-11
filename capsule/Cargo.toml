@@ -1,6 +1,6 @@
 ﻿[package]
 name = "hetao-capsule"
-version = "0.3.13"
+version = "0.3.23"
 edition = "2021"
 
 [dependencies]
@@ -31,6 +31,8 @@ windows = { version = "0.58", features = [
     "Win32_Media",
     "Win32_System_Com",
     "Win32_Security",
+    # 版本检查：WinHTTP（系统 TLS）读官网 update.json，不引入新第三方 crate
+    "Win32_Networking_WinHttp",
 ] }
 
 [profile.release]

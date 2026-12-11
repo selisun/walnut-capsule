@@ -1,0 +1,19 @@
+# NAS 端小屏配置（由 FPK 安装到 {TRIM_APPDEST}/screen/config.toml）
+# 修改后重启小屏进程生效；不含任何 NAS 地址或凭据。
+
+version = 1
+
+[display]
+theme = "pulsecore-dark"
+orientation = "landscape"
+flip = "normal"
+# 单帧约 1.8s，间隔低于 2s 会退化成连续重画（现场表现为闪屏）
+refresh_secs = 2
+brightness = 50
+
+[components]
+visible = ["cpu", "memory", "gpu", "network", "disk"]
+order = ["cpu", "memory", "gpu", "network", "disk"]
+
+[logging]
+level = "info"

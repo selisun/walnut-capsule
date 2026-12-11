@@ -1,0 +1,69 @@
+{
+  "schema": "hetao.theme/1",
+  "id": "pulsecore-dark",
+  "name": "PulseCore 深色（ARM）",
+  "author": "pulsecore-art",
+  "version": "2.0.0",
+  "palette": {
+    "bg": "#1A1A1A",
+    "card": "#00000000",
+    "text": "#FFFFFF",
+    "dim": "#9AA0A6",
+    "accent": "#FFFFFF",
+    "warn": "#FFB020",
+    "danger": "#FF5A5A"
+  },
+  "typography": {
+    "family": "Microsoft YaHei",
+    "base_px": 18,
+    "scale": 1.0,
+    "weights": { "title": 600, "value": 700 }
+  },
+  "background": {
+    "image": "pc-l-arm.png",
+    "variants": {
+      "landscape-arm": "pc-l-arm.png",
+      "portrait-arm": "pc-p-arm.png"
+    },
+    "fit": "cover",
+    "anchor": "center",
+    "dim": 0.0,
+    "fallback_color": "#1A1A1A"
+  },
+  "resources": [
+    { "path": "pc-l-arm.png", "kind": "image", "sha256": "e9f49b031cd892425fa6af9f1709cc63340438dec1e0fffee9585b611fc8f6e1" },
+    { "path": "pc-p-arm.png", "kind": "image", "sha256": "c1ab5a9184d144788220a6e998ae291c6e107121eb9f9f986597f35424cd765f" }
+  ],
+  "components": {
+    "visible": ["cpu", "memory", "gpu", "network", "disk"],
+    "styles": {}
+  },
+  "layout": { "template": "auto" },
+  "render": "legacy-overlay",
+  "overlay": {
+    "variants": {
+      "landscape": [
+        { "metric": "cpu_temp", "x": 208, "y": 30, "w": 44, "size": 22, "align": "right", "color": "#FFFFFF" },
+        { "metric": "cpu", "x": 208, "y": 88, "w": 44, "size": 22, "align": "right", "color": "#FFFFFF" },
+        { "metric": "gpu_temp", "x": 208, "y": 184, "w": 44, "size": 22, "align": "right", "color": "#FFFFFF" },
+        { "metric": "gpu", "x": 208, "y": 242, "w": 44, "size": 22, "align": "right", "color": "#FFFFFF" },
+        { "metric": "memory", "x": 380, "y": 33, "w": 48, "size": 22, "align": "right", "color": "#FFFFFF" },
+        { "metric": "disk_read", "x": 372, "y": 124, "w": 56, "size": 16, "align": "right", "color": "#FFFFFF", "decimals": 1, "rate_unit": "mb_fit" },
+        { "metric": "disk_write", "x": 372, "y": 158, "w": 56, "size": 16, "align": "right", "color": "#FFFFFF", "decimals": 1, "rate_unit": "mb_fit" },
+        { "metric": "network_up", "x": 372, "y": 234, "w": 56, "size": 16, "align": "right", "color": "#FFFFFF", "decimals": 1, "rate_unit": "mb_fit" },
+        { "metric": "network_down", "x": 372, "y": 268, "w": 56, "size": 16, "align": "right", "color": "#FFFFFF", "decimals": 1, "rate_unit": "mb_fit" }
+      ],
+      "portrait": [
+        { "metric": "cpu_temp", "x": 210, "y": 30, "w": 51, "size": 22, "align": "right", "color": "#FFFFFF" },
+        { "metric": "cpu", "x": 210, "y": 88, "w": 51, "size": 22, "align": "right", "color": "#FFFFFF" },
+        { "metric": "gpu_temp", "x": 210, "y": 170, "w": 51, "size": 22, "align": "right", "color": "#FFFFFF" },
+        { "metric": "gpu", "x": 210, "y": 228, "w": 51, "size": 22, "align": "right", "color": "#FFFFFF" },
+        { "metric": "memory", "x": 210, "y": 299, "w": 51, "size": 22, "align": "right", "color": "#FFFFFF" },
+        { "metric": "disk_read", "x": 210, "y": 354, "w": 51, "size": 16, "align": "right", "color": "#FFFFFF", "decimals": 1, "rate_unit": "mb_fit" },
+        { "metric": "disk_write", "x": 210, "y": 380, "w": 51, "size": 16, "align": "right", "color": "#FFFFFF", "decimals": 1, "rate_unit": "mb_fit" },
+        { "metric": "network_up", "x": 210, "y": 418, "w": 51, "size": 16, "align": "right", "color": "#FFFFFF", "decimals": 1, "rate_unit": "mb_fit" },
+        { "metric": "network_down", "x": 210, "y": 444, "w": 51, "size": 16, "align": "right", "color": "#FFFFFF", "decimals": 1, "rate_unit": "mb_fit" }
+      ]
+    }
+  }
+}

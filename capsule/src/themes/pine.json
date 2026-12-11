@@ -1,0 +1,22 @@
+{
+  "id": "pine",
+  "name": "松绿",
+  "base": "light",
+  "colors": {
+    "surface": "#EDF5EFF2",
+    "bigSurface": "#EDF5EF",
+    "card": "#FFFFFFFA",
+    "cardSub": "#E8F2EA",
+    "line": "#D6E5DA",
+    "track": "#DCE9DF",
+    "textPrimary": "#1E2B22",
+    "textSecondary": "#5C6F63",
+    "accent": "#2E8B57",
+    "read": "#1F63D6",
+    "write": "#2E8B57",
+    "rx": "#8B4FD8",
+    "tx": "#D97723",
+    "warn": "#C46A1B",
+    "danger": "#C0392B"
+  }
+}

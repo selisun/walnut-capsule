@@ -1,8 +1,14 @@
-//! Windows GDI 字形轮廓 → tiny-skia 路径填充。
-//! 不使用 DirectWrite/GPU/任何第三方字体 crate；字体使用系统已安装字体。
+//! 文字渲染后端：
+//! - Windows：GDI 字形轮廓 → tiny-skia 路径填充（不使用 DirectWrite/GPU/第三方字体 crate）
+//! - Linux（NAS）：系统 FreeType 8 位灰度字形位图 → 画布蒙版叠加
+
+pub mod mask;
 
 #[cfg(windows)]
 pub mod glyph;
+
+#[cfg(target_os = "linux")]
+pub mod freetype;
 
 #[cfg(windows)]
 use std::ffi::c_void;
