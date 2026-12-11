@@ -31,7 +31,7 @@ const appVersion = "0.2.3"
 
 // clientVersion 电脑端安装器版本，需与 capsule/installer/hetao-capsule.iss 的 AppVer 一致。
 // 版本策略：客户端与 fpk 各自独立计数——客户端每改一次递增；fpk 有改动也递增。
-const clientVersion = "0.3.23"
+const clientVersion = "0.3.24"
 
 func main() {
 	flagAddr := flag.String("addr", "", "监听地址（默认取安装时填写的端口，缺失回落 :8765）")
