@@ -3357,7 +3357,11 @@ const EM_SETMARGINS_MSG: u32 = 0x00D3;
 const IDC_CAP_LBL_OPACITY: usize = 221;
 const IDC_CAP_LBL_ORIENT: usize = 222;
 const IDC_CAP_LBL_STYLE: usize = 223;
-const IDC_CAP_SEP1: usize = 225;
+/// 「显示卡片」标题右侧的说明（开启后将在胶囊中展示）
+const IDC_CARDS_HINT_RIGHT: usize = 224;
+/// 外观卡里两行之间的细分隔线（比卡片边框更淡）
+const IDC_CAP_ROWSEP1: usize = 226;
+const IDC_CAP_ROWSEP2: usize = 227;
 /// 小屏页内的纯标签 / 分隔线
 const IDC_SCREEN_LBL_DIR: usize = 240;
 const IDC_SCREEN_SEP: usize = 241;
@@ -3491,9 +3495,9 @@ fn settings_page_cards(page: usize) -> &'static [(i32, i32, i32, i32)] {
         0 => &[(200, 72, 552, 152), (200, 230, 552, 168)],
         // 胶囊：显示卡片 / 外观 / 行为
         1 => &[
-            (200, 72, 552, 200),
-            (200, 280, 552, 180),
-            (200, 468, 552, 80),
+            (200, 72, 552, 169),
+            (200, 251, 552, 162),
+            (200, 423, 552, 88),
         ],
         // 小屏：连接状态 / 方向与显示项目 / 刷新亮度等
         3 => &[
@@ -3598,8 +3602,6 @@ const HINT_TEXTS: [&str; HINT_COUNT] = [
 /// 胶囊页新增的两个分组小标题
 const IDC_CAP_LBL_LOOK: usize = 112;
 const IDC_CAP_LBL_BEHAVIOR: usize = 113;
-/// 胶囊页新增的分隔线
-const IDC_CAP_SEP2: usize = 114;
 /// STATIC 图标样式 / 图标赋值消息（windows crate 未导出时自己给值）
 const SS_ICON_STYLE: u32 = 0x0003;
 const SS_CENTER_STYLE: u32 = 0x0001;
@@ -3631,9 +3633,10 @@ const PAGE_CONN_IDS: [usize; 17] = [
     IDC_HINT_ICON_BASE,
     IDC_HINT_ICON_BASE + 4,
 ];
-const PAGE_CAP_IDS: [usize; 25] = [
+const PAGE_CAP_IDS: [usize; 26] = [
     IDC_SEC_CARDS,
     IDC_HINT_ICON_BASE + 1,
+    IDC_CARDS_HINT_RIGHT,
     IDC_CARDS_HINT,
     IDC_CARD_BASE,
     IDC_CARD_BASE + 1,
@@ -3641,20 +3644,20 @@ const PAGE_CAP_IDS: [usize; 25] = [
     IDC_CARD_BASE + 3,
     IDC_CARD_BASE + 4,
     IDC_CARD_BASE + 5,
-    IDC_CAP_SEP1,
     IDC_CAP_LBL_OPACITY,
     IDC_OPACITY_SLIDER,
     IDC_OPACITY_VALUE,
+    IDC_CAP_ROWSEP1,
     IDC_CAP_LBL_ORIENT,
     IDC_ORIENT_BASE,
     IDC_ORIENT_BASE + 1,
     IDC_ORIENT_BASE + 2,
+    IDC_CAP_ROWSEP2,
     IDC_CAP_LBL_STYLE,
     IDC_STYLE_BASE,
     IDC_STYLE_BASE + 1,
     IDC_CLICK_OUTSIDE_CHK,
     IDC_FS_CHK,
-    IDC_CAP_SEP2,
     IDC_CAP_LBL_LOOK,
     IDC_CAP_LBL_BEHAVIOR,
 ];
@@ -3722,6 +3725,8 @@ const PAGE_ABOUT_IDS: [usize; 11] = [
 const BN_CLICKED_CODE: u32 = 0;
 /// 静态控件的自绘样式（SS_OWNERDRAW）：用来画 1px 分隔线
 const SS_OWNERDRAW_STYLE: u32 = 0x000D;
+/// 静态文本右对齐（SS_RIGHT）
+const SS_RIGHT_STYLE: u32 = 0x0002;
 
 /// 开关类控件（自绘 iOS 风格开关）：勾选态存在控件属性里，
 /// 因为 BS_OWNERDRAW 不保证维护 BM_GETCHECK 的原生状态。
@@ -4606,6 +4611,225 @@ fn fill_solid(pm: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, rgba: (u8, u8,
     );
 }
 
+fn stroke_solid(
+    pm: &mut tiny_skia::Pixmap,
+    path: &tiny_skia::Path,
+    rgba: (u8, u8, u8, u8),
+    width: f32,
+) {
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(rgba.0, rgba.1, rgba.2, rgba.3);
+    paint.anti_alias = true;
+    let stroke = tiny_skia::Stroke {
+        width,
+        ..Default::default()
+    };
+    pm.stroke_path(
+        path,
+        &paint,
+        &stroke,
+        tiny_skia::Transform::identity(),
+        None,
+    );
+}
+
+/// 椭圆路径（存储状态图标的圆筒用）。
+fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<tiny_skia::Path> {
+    let k = 0.5523;
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(cx + rx, cy);
+    pb.cubic_to(cx + rx, cy + ry * k, cx + rx * k, cy + ry, cx, cy + ry);
+    pb.cubic_to(cx - rx * k, cy + ry, cx - rx, cy + ry * k, cx - rx, cy);
+    pb.cubic_to(cx - rx, cy - ry * k, cx - rx * k, cy - ry, cx, cy - ry);
+    pb.cubic_to(cx + rx * k, cy - ry, cx + rx, cy - ry * k, cx + rx, cy);
+    pb.close();
+    pb.finish()
+}
+
+/// 胶囊卡片格左侧的 14px 线性图标（按位图实际尺寸等比缩放，透明底）。
+/// idx：0 CPU / 1 内存 / 2 显卡 / 3 网络 / 4 硬盘读写 / 5 存储状态。
+fn draw_device_icon(pm: &mut tiny_skia::Pixmap, idx: usize) {
+    let w = pm.width() as f32;
+    let h = pm.height() as f32;
+    let s = w.min(h) / 14.0;
+    let ink = (0x78, 0x85, 0x92, 255);
+    let sc = |v: f32| v * s;
+    let thin = (1.0 * s).max(0.8);
+    let line = (1.2 * s).max(1.0);
+    let cx = w / 2.0;
+
+    match idx {
+        0 => {
+            if let Some(p) = round_rect_path(
+                sc(3.6),
+                sc(3.6),
+                sc(6.8),
+                sc(6.8),
+                sc(1.4),
+                sc(1.4),
+                sc(1.4),
+                sc(1.4),
+            ) {
+                stroke_solid(pm, &p, ink, line);
+            }
+            if let Some(p) = round_rect_path(
+                sc(5.9),
+                sc(5.9),
+                sc(2.2),
+                sc(2.2),
+                sc(0.6),
+                sc(0.6),
+                sc(0.6),
+                sc(0.6),
+            ) {
+                stroke_solid(pm, &p, ink, thin);
+            }
+            let mut pb = tiny_skia::PathBuilder::new();
+            for t in [5.1f32, 7.0, 8.9] {
+                pb.move_to(sc(t), sc(1.6));
+                pb.line_to(sc(t), sc(3.6));
+                pb.move_to(sc(t), sc(10.4));
+                pb.line_to(sc(t), sc(12.4));
+                pb.move_to(sc(1.6), sc(t));
+                pb.line_to(sc(3.6), sc(t));
+                pb.move_to(sc(10.4), sc(t));
+                pb.line_to(sc(12.4), sc(t));
+            }
+            if let Some(p) = pb.finish() {
+                stroke_solid(pm, &p, ink, thin);
+            }
+        }
+        1 => {
+            if let Some(p) = round_rect_path(
+                sc(1.6),
+                sc(4.0),
+                sc(10.8),
+                sc(6.0),
+                sc(1.2),
+                sc(1.2),
+                sc(1.2),
+                sc(1.2),
+            ) {
+                stroke_solid(pm, &p, ink, line);
+            }
+            let mut pb = tiny_skia::PathBuilder::new();
+            for t in [4.0f32, 7.0, 10.0] {
+                pb.move_to(sc(t), sc(10.0));
+                pb.line_to(sc(t), sc(11.8));
+            }
+            pb.move_to(sc(3.4), sc(6.3));
+            pb.line_to(sc(10.6), sc(6.3));
+            pb.move_to(sc(3.4), sc(8.0));
+            pb.line_to(sc(7.0), sc(8.0));
+            if let Some(p) = pb.finish() {
+                stroke_solid(pm, &p, ink, thin);
+            }
+        }
+        2 => {
+            if let Some(p) = round_rect_path(
+                sc(1.8),
+                sc(3.4),
+                sc(10.4),
+                sc(7.4),
+                sc(1.2),
+                sc(1.2),
+                sc(1.2),
+                sc(1.2),
+            ) {
+                stroke_solid(pm, &p, ink, line);
+            }
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.push_circle(sc(5.4), sc(7.0), sc(1.9));
+            if let Some(p) = pb.finish() {
+                stroke_solid(pm, &p, ink, thin);
+            }
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.push_circle(sc(5.4), sc(7.0), sc(0.55));
+            if let Some(p) = pb.finish() {
+                fill_solid(pm, &p, ink);
+            }
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.move_to(sc(9.0), sc(8.1));
+            pb.line_to(sc(11.2), sc(8.1));
+            pb.move_to(sc(9.0), sc(9.7));
+            pb.line_to(sc(11.2), sc(9.7));
+            pb.move_to(sc(3.0), sc(11.2));
+            pb.line_to(sc(3.0), sc(12.0));
+            if let Some(p) = pb.finish() {
+                stroke_solid(pm, &p, ink, thin);
+            }
+        }
+        3 => {
+            let mut pb = tiny_skia::PathBuilder::new();
+            for (x, y) in [(7.0f32, 3.2f32), (3.2, 10.6), (10.8, 10.6)] {
+                pb.push_circle(sc(x), sc(y), sc(1.5));
+            }
+            if let Some(p) = pb.finish() {
+                stroke_solid(pm, &p, ink, thin);
+            }
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.move_to(sc(7.0), sc(4.7));
+            pb.line_to(sc(7.0), sc(7.2));
+            pb.move_to(sc(3.9), sc(9.5));
+            pb.line_to(sc(6.2), sc(7.2));
+            pb.move_to(sc(10.1), sc(9.5));
+            pb.line_to(sc(7.8), sc(7.2));
+            if let Some(p) = pb.finish() {
+                stroke_solid(pm, &p, ink, thin);
+            }
+        }
+        4 => {
+            if let Some(p) = round_rect_path(
+                sc(1.8),
+                sc(2.6),
+                sc(10.4),
+                sc(8.8),
+                sc(1.4),
+                sc(1.4),
+                sc(1.4),
+                sc(1.4),
+            ) {
+                stroke_solid(pm, &p, ink, line);
+            }
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.push_circle(sc(6.3), sc(7.0), sc(2.7));
+            if let Some(p) = pb.finish() {
+                stroke_solid(pm, &p, ink, thin);
+            }
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.push_circle(sc(6.3), sc(7.0), sc(0.6));
+            if let Some(p) = pb.finish() {
+                fill_solid(pm, &p, ink);
+            }
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.move_to(sc(10.6), sc(3.9));
+            pb.line_to(sc(7.0), sc(5.8));
+            if let Some(p) = pb.finish() {
+                stroke_solid(pm, &p, ink, thin);
+            }
+        }
+        _ => {
+            if let Some(p) = ellipse_path(cx, sc(3.4), sc(4.6), sc(1.7)) {
+                stroke_solid(pm, &p, ink, thin);
+            }
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.move_to(sc(2.4), sc(3.4));
+            pb.line_to(sc(2.4), sc(10.6));
+            pb.move_to(sc(11.6), sc(3.4));
+            pb.line_to(sc(11.6), sc(10.6));
+            if let Some(p) = pb.finish() {
+                stroke_solid(pm, &p, ink, thin);
+            }
+            if let Some(p) = ellipse_path(cx, sc(7.0), sc(4.6), sc(1.7)) {
+                stroke_solid(pm, &p, ink, thin);
+            }
+            if let Some(p) = ellipse_path(cx, sc(10.6), sc(4.6), sc(1.7)) {
+                stroke_solid(pm, &p, ink, thin);
+            }
+        }
+    }
+}
+
 /// 控件位图类型（`kind` 的低位含义）：
 /// - 0/1：开关关闭 / 开启
 /// - 8 + bit0(选中) + bit1(左圆角) + bit2(右圆角)：分段控件
@@ -4627,14 +4851,19 @@ const CTL_KIND_TOOLTIP: u8 = 34;
 const CTL_KIND_MODE: u8 = 36;
 /// 显示模式示意缩略图：38 胶囊 / 39 三环 / 40 小屏
 const CTL_KIND_MODE_SKETCH: u8 = 38;
+/// 胶囊卡片格左侧的线性小图标：48 CPU / 49 内存 / 50 显卡 / 51 网络 / 52 硬盘读写 / 53 存储状态
+const CTL_KIND_DEVICE_ICON: u8 = 48;
 
 /// 用 tiny-skia 离屏画一张抗锯齿控件位图（白底不透明，可直接 BitBlt）。
 fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
     let wu = w.max(2) as u32;
     let hu = h.max(2) as u32;
     let mut pm = tiny_skia::Pixmap::new(wu, hu)?;
-    // 滑块与对勾要保留透明背景（AlphaBlend 上屏），其余控件铺白底后直接 BitBlt
-    if kind != CTL_KIND_KNOB && kind != CTL_KIND_CHECK {
+    // 滑块 / 对勾 / 线性小图标要保留透明背景（AlphaBlend 上屏），其余控件铺白底后直接 BitBlt
+    let translucent = kind == CTL_KIND_KNOB
+        || kind == CTL_KIND_CHECK
+        || (CTL_KIND_DEVICE_ICON..CTL_KIND_DEVICE_ICON + 6).contains(&kind);
+    if !translucent {
         pm.fill(tiny_skia::Color::WHITE);
     }
     let (fw, fh) = (wu as f32, hu as f32);
@@ -4677,30 +4906,19 @@ fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
         }
         CTL_KIND_KNOB => {
             let c = (fw / 2.0, fh / 2.0);
-            let r = fw / 2.0 - 1.0;
+            let r = fw / 2.0 - 1.5;
             // 阴影（透明底，AlphaBlend 时可透出轨道）
             let mut pb = tiny_skia::PathBuilder::new();
-            pb.push_circle(c.0, c.1 + 1.0, r);
+            pb.push_circle(c.0, c.1 + 0.8, r);
             if let Some(p) = pb.finish() {
-                fill_solid(&mut pm, &p, (15, 23, 42, 28));
+                fill_solid(&mut pm, &p, (15, 23, 42, 30));
             }
-            // 白色滑块 + 1px 描边
+            // 白色滑块 + 2px 墨青描边（设计稿 slider thumb）
             let mut pb = tiny_skia::PathBuilder::new();
-            pb.push_circle(c.0, c.1, r - 1.0);
+            pb.push_circle(c.0, c.1, r);
             if let Some(p) = pb.finish() {
                 fill_solid(&mut pm, &p, (255, 255, 255, 255));
-            }
-            let mut pb = tiny_skia::PathBuilder::new();
-            pb.push_circle(c.0, c.1, r - 1.0);
-            if let Some(p) = pb.finish() {
-                let mut paint = tiny_skia::Paint::default();
-                paint.set_color_rgba8(203, 208, 216, 255);
-                paint.anti_alias = true;
-                let stroke = tiny_skia::Stroke {
-                    width: 1.0,
-                    ..Default::default()
-                };
-                pm.stroke_path(&p, &paint, &stroke, tiny_skia::Transform::identity(), None);
+                stroke_solid(&mut pm, &p, (11, 79, 74, 255), 2.0);
             }
         }
         k if (CTL_KIND_CARD..CTL_KIND_CARD + 2).contains(&k) => {
@@ -4902,6 +5120,9 @@ fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
                     }
                 }
             }
+        }
+        k if (CTL_KIND_DEVICE_ICON..CTL_KIND_DEVICE_ICON + 6).contains(&k) => {
+            draw_device_icon(&mut pm, (k - CTL_KIND_DEVICE_ICON) as usize);
         }
         _ => {
             let up = kind == CTL_KIND_CHEVRON + 1;
@@ -5337,10 +5558,10 @@ unsafe fn draw_level_slider(hdc: HDC, rc: RECT, value: u32, min: u32, max: u32) 
     let ratio = (value.clamp(min, max) - min) as f32 / (max - min) as f32;
     let cx = l + (ratio * (r - l) as f32).round() as i32;
 
-    let th = 6;
+    let th = 5;
     let old_brush = SelectObject(
         hdc,
-        HGDIOBJ(cached_brush("set_sl_track", settings_rgb(229, 231, 235)).0),
+        HGDIOBJ(cached_brush("set_sl_track", settings_rgb(0xE3, 0xE7, 0xEC)).0),
     );
     let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
     let _ = RoundRect(hdc, l, cy - th / 2, r, cy + th / 2, th, th);
@@ -5351,7 +5572,7 @@ unsafe fn draw_level_slider(hdc: HDC, rc: RECT, value: u32, min: u32, max: u32) 
     let _ = SelectObject(hdc, old_brush);
     let _ = SelectObject(hdc, old_pen);
 
-    let d = 18;
+    let d = 14;
     blit_ctl_bitmap_alpha(
         hdc,
         ctl_bitmap_alpha(d, d, CTL_KIND_KNOB),
@@ -5490,7 +5711,7 @@ fn segment_corners(id: usize) -> (bool, bool) {
     }
 }
 
-/// 胶囊页卡片格：浅底小卡 + 左侧名称 + 右侧 30×18 小开关。
+/// 胶囊页卡片格：浅底小卡 + 左侧图标与名称 + 右侧 30×18 小开关。
 unsafe fn draw_card_tile(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT) {
     let _ = FillRect(hdc, &rc, cached_brush("set_card", set_card_bg()));
     let bg = cached_brush("set_tile_bg", settings_rgb(0xFC, 0xFD, 0xFD));
@@ -5509,14 +5730,26 @@ unsafe fn draw_card_tile(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT)
     let _ = SelectObject(hdc, old_brush);
     let _ = SelectObject(hdc, old_pen);
 
+    // 左侧 14px 线性图标（CPU / 内存 / 显卡 / 网络 / 硬盘读写 / 存储状态）
+    let icon = 14;
+    let idx = CARD_LABELS.iter().position(|l| *l == label).unwrap_or(0);
+    blit_ctl_bitmap_alpha(
+        hdc,
+        ctl_bitmap_alpha(icon, icon, CTL_KIND_DEVICE_ICON + idx as u8),
+        rc.left + 10,
+        rc.top + (rc.bottom - rc.top - icon) / 2,
+        icon,
+        icon,
+    );
+
     if !font.is_invalid() {
         let _ = SelectObject(hdc, HGDIOBJ(font.0));
     }
     let _ = SetBkMode(hdc, TRANSPARENT);
-    let _ = SetTextColor(hdc, set_text());
+    let _ = SetTextColor(hdc, settings_rgb(0x3D, 0x47, 0x53));
     let mut text: Vec<u16> = label.encode_utf16().collect();
     let mut trc = RECT {
-        left: rc.left + 12,
+        left: rc.left + 10 + icon + 7,
         top: rc.top,
         right: rc.right - 42,
         bottom: rc.bottom,
@@ -5525,7 +5758,7 @@ unsafe fn draw_card_tile(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT)
     let _ = DrawTextW(hdc, &mut text, &mut trc, fmt);
 
     let (tw, th) = (30, 18);
-    let left = rc.right - 8 - tw;
+    let left = rc.right - 9 - tw;
     let top = rc.top + (rc.bottom - rc.top - th) / 2;
     let kind = if on { 1 } else { CTL_KIND_SWITCH };
     blit_ctl_bitmap(hdc, ctl_bitmap(tw, th, kind), left, top, tw, th);
@@ -5598,12 +5831,12 @@ unsafe fn draw_switch_row(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT
         let _ = SelectObject(hdc, HGDIOBJ(font.0));
     }
     let _ = SetBkMode(hdc, TRANSPARENT);
-    let _ = SetTextColor(hdc, set_text());
+    let _ = SetTextColor(hdc, set_text2());
     let mut text: Vec<u16> = label.encode_utf16().collect();
     let mut trc = RECT {
-        left: rc.left + 4,
+        left: rc.left + 2,
         top: rc.top,
-        right: rc.right - 52,
+        right: rc.right - 50,
         bottom: rc.bottom,
     };
     let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
@@ -5611,7 +5844,7 @@ unsafe fn draw_switch_row(hdc: HDC, rc: RECT, label: &str, on: bool, font: HFONT
 
     let tw = 34;
     let th = 20;
-    let left = rc.right - 4 - tw;
+    let left = rc.right - 2 - tw;
     let top = rc.top + (rc.bottom - rc.top - th) / 2;
     let kind = if on { 1 } else { CTL_KIND_SWITCH };
     blit_ctl_bitmap(hdc, ctl_bitmap(tw, th, kind), left, top, tw, th);
@@ -5669,7 +5902,7 @@ unsafe fn draw_segment(hdc: HDC, rc: RECT, label: &str, checked: bool, font: HFO
         let _ = SelectObject(hdc, HGDIOBJ(font.0));
     }
     let _ = SetBkMode(hdc, TRANSPARENT);
-    let _ = SetTextColor(hdc, if checked { set_teal() } else { set_text2() });
+    let _ = SetTextColor(hdc, if checked { set_text() } else { set_hint() });
     let mut text: Vec<u16> = label.encode_utf16().collect();
     let mut trc = rc;
     let fmt = DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
@@ -5807,7 +6040,7 @@ fn settings_refresh_screen_buttons(hwnd: HWND, cfg: &crate::config::ScreenConfig
 /// 切页：只显示 `page` 那一页的控件，其余页整组隐藏。
 /// 覆盖静态标签、编辑框、复选框、单选钮与分隔线（都按 ID 定位）。
 /// 卡片小标题 / 说明行：统一切成 11px 小字（不逐处 WM_SETFONT）。
-const LABEL_FONT_IDS: [usize; 11] = [
+const LABEL_FONT_IDS: [usize; 13] = [
     IDC_SEC_CONN,
     IDC_SEC_CARDS,
     IDC_CONN_LBL_UI,
@@ -5815,6 +6048,8 @@ const LABEL_FONT_IDS: [usize; 11] = [
     IDC_CAP_LBL_BEHAVIOR,
     IDC_CAPTHEME_LBL,
     IDC_CARDS_HINT,
+    IDC_CARDS_HINT_RIGHT,
+    IDC_OPACITY_VALUE,
     IDC_ABOUT_LBL_UPDATE,
     IDC_ABOUT_LBL_POSITION,
     IDC_ABOUT_LBL_BLOG,
@@ -6803,7 +7038,7 @@ fn settings_wndproc_impl(
                 );
 
                 // ---- 页二：胶囊（显示卡片 + 外观 + 行为）----
-                let k0 = 88; // 胶囊页基准 y
+                let k0 = 85; // 胶囊页基准 y（卡片内边距 13）
                 mk_child(
                     "STATIC",
                     "显示卡片",
@@ -6819,11 +7054,23 @@ fn settings_wndproc_impl(
                     "BUTTON",
                     "",
                     WINDOW_STYLE(BS_OWNERDRAW as u32),
-                    PAD + 60,
-                    k0 + 1,
-                    16,
-                    16,
+                    PAD + 49,
+                    k0 + 2,
+                    12,
+                    12,
                     IDC_HINT_ICON_BASE + 1,
+                );
+                // 卡片右上角的说明（设计稿 card-head 右侧 hint）；
+                // 只占右半段，避免静态控件底色盖住左侧标题
+                mk_child(
+                    "STATIC",
+                    "开启后将在胶囊中展示",
+                    WINDOW_STYLE(SS_RIGHT_STYLE),
+                    PAD + 200,
+                    k0,
+                    CW - 200,
+                    16,
+                    IDC_CARDS_HINT_RIGHT,
                 );
                 // 3 列格子：图标 + 名称 + 右侧小开关（与设计稿一致）
                 for (i, label) in CARD_LABELS.iter().enumerate() {
@@ -6833,15 +7080,15 @@ fn settings_wndproc_impl(
                         "BUTTON",
                         label,
                         WINDOW_STYLE(BS_OWNERDRAW as u32),
-                        PAD + col * 178,
-                        k0 + 40 + row * 42,
-                        172,
-                        36,
+                        PAD + col * 176,
+                        k0 + 26 + row * 42,
+                        168,
+                        34,
                         IDC_CARD_BASE + i,
                     );
                     set_check(IDC_CARD_BASE + i, state.config.capsule.cards.all()[i]);
                 }
-                // 回显当前排列顺序（与点击开关后的回显一致）
+                // 面板顺序信息条：浅青底 + ⓘ + 说明（与点击开关后的回显一致）
                 let names: Vec<&str> = state
                     .config
                     .capsule
@@ -6853,30 +7100,21 @@ fn settings_wndproc_impl(
                 mk_child(
                     "STATIC",
                     &format!("面板顺序：{}", names.join(" → ")),
-                    WINDOW_STYLE(0),
-                    PAD,
-                    k0 + 158,
-                    CW,
-                    16,
-                    IDC_CARDS_HINT,
-                );
-                mk_child(
-                    "STATIC",
-                    "",
                     WINDOW_STYLE(SS_OWNERDRAW_STYLE),
                     PAD,
-                    k0 + 178,
-                    CW,
-                    1,
-                    IDC_CAP_SEP1,
+                    k0 + 112,
+                    521,
+                    30,
+                    IDC_CARDS_HINT,
                 );
                 // 外观：透明度 / 方向 / 展开样式（分段控件）；主题选择在「胶囊主题」页
+                let l0 = 264; // 外观卡内容起点
                 mk_child(
                     "STATIC",
                     "外观",
                     WINDOW_STYLE(0),
                     PAD,
-                    k0 + 190,
+                    l0,
                     200,
                     16,
                     IDC_CAP_LBL_LOOK,
@@ -6886,8 +7124,8 @@ fn settings_wndproc_impl(
                     "透明度",
                     WINDOW_STYLE(0),
                     PAD,
-                    k0 + 257,
-                    124,
+                    l0 + 35,
+                    86,
                     18,
                     IDC_CAP_LBL_OPACITY,
                 );
@@ -6899,9 +7137,9 @@ fn settings_wndproc_impl(
                     "BUTTON",
                     "",
                     WINDOW_STYLE(BS_OWNERDRAW as u32),
-                    PAD + 132,
-                    k0 + 250,
-                    300,
+                    PAD + 251,
+                    l0 + 28,
+                    234,
                     32,
                     IDC_OPACITY_SLIDER,
                 );
@@ -6909,33 +7147,44 @@ fn settings_wndproc_impl(
                 mk_child(
                     "STATIC",
                     &format!("{}%", per_mille / 10),
-                    WINDOW_STYLE(0),
-                    PAD + 440,
-                    k0 + 257,
-                    60,
+                    WINDOW_STYLE(SS_RIGHT_STYLE),
+                    PAD + 491,
+                    l0 + 35,
+                    30,
                     18,
                     IDC_OPACITY_VALUE,
                 );
                 subclass_slider(slider, opacity_slider_proc);
+                // 行间细分隔线（设计稿 set-row + set-row 的 border-top）
+                mk_child(
+                    "STATIC",
+                    "",
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    PAD,
+                    l0 + 62,
+                    521,
+                    1,
+                    IDC_CAP_ROWSEP1,
+                );
                 mk_child(
                     "STATIC",
                     "显示方向",
                     WINDOW_STYLE(0),
                     PAD,
-                    k0 + 295,
-                    124,
+                    l0 + 72,
+                    86,
                     18,
                     IDC_CAP_LBL_ORIENT,
                 );
-                let orient_w = [90, 90, 90];
-                let mut orient_x = PAD + 132;
+                let orient_w = [52, 52, 52];
+                let mut orient_x = PAD + 251;
                 for (i, label) in ORIENT_LABELS.iter().enumerate() {
                     mk_child(
                         "BUTTON",
                         label,
                         WINDOW_STYLE(BS_OWNERDRAW as u32),
                         orient_x,
-                        k0 + 288,
+                        l0 + 65,
                         orient_w[i],
                         32,
                         IDC_ORIENT_BASE + i,
@@ -6949,23 +7198,33 @@ fn settings_wndproc_impl(
                 set_check(IDC_ORIENT_BASE + orient_idx, true);
                 mk_child(
                     "STATIC",
+                    "",
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    PAD,
+                    l0 + 99,
+                    521,
+                    1,
+                    IDC_CAP_ROWSEP2,
+                );
+                mk_child(
+                    "STATIC",
                     "展开样式",
                     WINDOW_STYLE(0),
                     PAD,
-                    k0 + 333,
-                    124,
+                    l0 + 109,
+                    86,
                     18,
                     IDC_CAP_LBL_STYLE,
                 );
-                let style_w = [110, 110];
-                let mut style_x = PAD + 132;
+                let style_w = [62, 62];
+                let mut style_x = PAD + 251;
                 for (i, label) in STYLE_LABELS.iter().enumerate() {
                     mk_child(
                         "BUTTON",
                         label,
                         WINDOW_STYLE(BS_OWNERDRAW as u32),
                         style_x,
-                        k0 + 326,
+                        l0 + 102,
                         style_w[i],
                         32,
                         IDC_STYLE_BASE + i,
@@ -6977,23 +7236,14 @@ fn settings_wndproc_impl(
                     .position(|v| *v == state.config.capsule.expand_style)
                     .unwrap_or(0);
                 set_check(IDC_STYLE_BASE + style_idx, true);
-                mk_child(
-                    "STATIC",
-                    "",
-                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
-                    PAD,
-                    k0 + 370,
-                    CW,
-                    1,
-                    IDC_CAP_SEP2,
-                );
-                // 行为：三个开关
+                // 行为：两个开关并排（设计稿 two-col）
+                let b0 = 436; // 行为卡内容起点
                 mk_child(
                     "STATIC",
                     "行为",
                     WINDOW_STYLE(0),
                     PAD,
-                    k0 + 382,
+                    b0,
                     200,
                     16,
                     IDC_CAP_LBL_BEHAVIOR,
@@ -7003,9 +7253,9 @@ fn settings_wndproc_impl(
                     "面板自动收起",
                     WINDOW_STYLE(BS_OWNERDRAW as u32),
                     PAD,
-                    k0 + 404,
-                    CW / 2 - 8,
-                    34,
+                    b0 + 26,
+                    251,
+                    36,
                     IDC_CLICK_OUTSIDE_CHK,
                 );
                 set_check(
@@ -7016,10 +7266,10 @@ fn settings_wndproc_impl(
                     "BUTTON",
                     "全屏应用时自动隐藏",
                     WINDOW_STYLE(BS_OWNERDRAW as u32),
-                    PAD + CW / 2 + 8,
-                    k0 + 404,
-                    CW / 2 - 8,
-                    34,
+                    PAD + 271,
+                    b0 + 26,
+                    251,
+                    36,
                     IDC_FS_CHK,
                 );
                 set_check(IDC_FS_CHK, state.config.capsule.hide_on_fullscreen);
@@ -7729,11 +7979,15 @@ fn settings_wndproc_impl(
                     let _ = SetTextColor(hdc, color);
                     return LRESULT(cached_brush("set_side", set_side_bg()).0 as isize);
                 }
-                if same(IDC_CONN_LBL_ADDR_HINT) {
+                if same(IDC_CONN_LBL_ADDR_HINT) || same(IDC_CARDS_HINT_RIGHT) {
                     let _ = SetTextColor(hdc, set_hint_light());
                     return LRESULT(cached_brush("set_card", set_card_bg()).0 as isize);
                 }
-                let is_text2 = same(IDC_CONN_LBL_ADDR) || same(IDC_CONN_LBL_TOKEN);
+                let is_text2 = same(IDC_CONN_LBL_ADDR)
+                    || same(IDC_CONN_LBL_TOKEN)
+                    || same(IDC_CAP_LBL_OPACITY)
+                    || same(IDC_CAP_LBL_ORIENT)
+                    || same(IDC_CAP_LBL_STYLE);
                 let is_link = same(IDC_ABOUT_BLOG) || same(IDC_ABOUT_UPDATE);
                 let is_hint = same(IDC_SEC_CONN)
                     || same(IDC_SEC_CARDS)
@@ -7743,6 +7997,7 @@ fn settings_wndproc_impl(
                     || same(IDC_SCREEN_LBL_COLOR)
                     || same(IDC_CAPTHEME_LBL)
                     || same(IDC_CARDS_HINT)
+                    || same(IDC_OPACITY_VALUE)
                     || same(IDC_SCREEN_STATUS)
                     || same(IDC_ABOUT_VERSION)
                     || same(IDC_ABOUT_HINT)
@@ -7853,15 +8108,64 @@ fn settings_wndproc_impl(
                     return LRESULT(1);
                 }
 
+                // ---- 面板顺序信息条：浅青底 + ⓘ + 说明 ----
+                if id == IDC_CARDS_HINT {
+                    let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
+                    let old_brush = SelectObject(
+                        dis.hdc,
+                        HGDIOBJ(cached_brush("set_info_bar", settings_rgb(0xF1, 0xF7, 0xF6)).0),
+                    );
+                    let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
+                    let _ = RoundRect(dis.hdc, rc.left, rc.top, rc.right, rc.bottom, 16, 16);
+                    let _ = SelectObject(dis.hdc, old_brush);
+                    let _ = SelectObject(dis.hdc, old_pen);
+                    let d = 13;
+                    blit_ctl_bitmap_alpha(
+                        dis.hdc,
+                        ctl_bitmap_alpha(d, d, CTL_KIND_INFO),
+                        rc.left + 9,
+                        (rc.top + rc.bottom - d) / 2,
+                        d,
+                        d,
+                    );
+                    let mut buf = [0u16; 160];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    if !state.label_font.is_invalid() {
+                        let _ = SelectObject(dis.hdc, HGDIOBJ(state.label_font.0));
+                    }
+                    let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                    let _ = SetTextColor(dis.hdc, settings_rgb(0x4F, 0x6B, 0x68));
+                    let mut text = buf[..n].to_vec();
+                    let mut trc = RECT {
+                        left: rc.left + 9 + d + 6,
+                        top: rc.top,
+                        right: rc.right - 9,
+                        bottom: rc.bottom,
+                    };
+                    let fmt = DRAW_TEXT_FORMAT(
+                        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
+                    );
+                    let _ = DrawTextW(dis.hdc, &mut text, &mut trc, fmt);
+                    return LRESULT(1);
+                }
+
                 // ---- 1px 分隔线（SS_OWNERDRAW 静态控件）----
                 if id == IDC_HEAD_SEP
                     || id == IDC_CONN_SEP
-                    || id == IDC_CAP_SEP1
-                    || id == IDC_CAP_SEP2
                     || id == IDC_SCREEN_SEP
                     || id == IDC_SCREEN_SEP2
                 {
                     let _ = FillRect(dis.hdc, &rc, cached_brush("set_line", set_line()));
+                    return LRESULT(1);
+                }
+
+                // ---- 外观卡内的行间细线 ----
+                if id == IDC_CAP_ROWSEP1 || id == IDC_CAP_ROWSEP2 {
+                    let _ = FillRect(
+                        dis.hdc,
+                        &rc,
+                        cached_brush("set_line_soft", settings_rgb(0xF0, 0xF2, 0xF5)),
+                    );
                     return LRESULT(1);
                 }
 
@@ -8053,14 +8357,14 @@ fn settings_wndproc_impl(
                     let mut buf = [0u16; 64];
                     let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
                     let label = String::from_utf16_lossy(&buf[..n]);
-                    draw_segment(
-                        dis.hdc,
-                        rc,
-                        &label,
-                        ctl_checked(dis._hwnd_item),
-                        state.settings_font,
-                        id,
-                    );
+                    let checked = ctl_checked(dis._hwnd_item);
+                    // 设计稿：选中项白底 + 深色加粗字，未选中灰字
+                    let font = if checked && !state.strong_font.is_invalid() {
+                        state.strong_font
+                    } else {
+                        state.settings_font
+                    };
+                    draw_segment(dis.hdc, rc, &label, checked, font, id);
                     return LRESULT(1);
                 }
 
