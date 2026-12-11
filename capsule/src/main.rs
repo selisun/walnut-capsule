@@ -16,6 +16,7 @@ mod pc_metrics;
 mod screen_bridge;
 mod screen_native;
 mod screen_remote;
+mod sha256;
 /// 主题结构 + 对比度校正：暂未接入渲染，先做纯逻辑与测试。
 #[allow(dead_code)]
 mod theme;

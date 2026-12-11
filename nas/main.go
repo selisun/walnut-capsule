@@ -27,11 +27,11 @@ const defaultPort = 8765
 
 // appVersion 仅作 TRIM_APPVER 缺失时的兜底显示，正常由 fpk 注入。
 // 需与 hetaocapsule/manifest 的 version 保持一致。
-const appVersion = "0.2.3"
+const appVersion = "0.3.4"
 
 // clientVersion 电脑端安装器版本，需与 capsule/installer/hetao-capsule.iss 的 AppVer 一致。
 // 版本策略：客户端与 fpk 各自独立计数——客户端每改一次递增；fpk 有改动也递增。
-const clientVersion = "0.3.24"
+const clientVersion = "0.3.27"
 
 func main() {
 	flagAddr := flag.String("addr", "", "监听地址（默认取安装时填写的端口，缺失回落 :8765）")
@@ -86,14 +86,6 @@ func main() {
 
 	col.Run()
 
-	// 飞牛统一网关 unix socket：NAS 端管理页（令牌/网卡/日志）。网关已校验飞牛登录态。
-	// 放在独立监听上，局域网 TCP 端口绝不暴露该页面，令牌不会在局域网裸奔。
-	if appDest != "" {
-		if err := serveAdmin(appDest, stateDir, col, tok, listenPort); err != nil {
-			log.Printf("admin socket 启动失败：%v", err)
-		}
-	}
-
 	// 局域网 TCP：仅数据 API（/health、/metrics、/ws、/screen/config），令牌鉴权。
 	// appDest 为空（非 FPK 运行）时不提供小屏控制，接口返回 503。
 	screenDeps := server.ScreenDeps{}
@@ -106,6 +98,16 @@ func main() {
 		}
 	}
 	srv := server.New(col, tok, screenDeps)
+	// 禁用名单落在状态目录：管理员禁用某台电脑后，重启 NAS 应用仍然生效。
+	srv.Clients().SetStateDir(stateDir)
+
+	// 飞牛统一网关 unix socket：NAS 端管理页（令牌/网卡/客户端/日志）。网关已校验飞牛登录态。
+	// 放在独立监听上，局域网 TCP 端口绝不暴露该页面，令牌不会在局域网裸奔。
+	if appDest != "" {
+		if err := serveAdmin(appDest, stateDir, col, tok, listenPort, srv.Clients()); err != nil {
+			log.Printf("admin socket 启动失败：%v", err)
+		}
+	}
 	httpSrv := &http.Server{
 		Addr:              listenAddr,
 		Handler:           srv.Handler(),
@@ -185,7 +187,7 @@ func parseListenAddr(v string) (string, int, error) {
 
 // serveAdmin 在 ${TRIM_APPDEST}/app.sock 上提供管理页，
 // 网关把 /app/<appname>/* 转发到这里（保留前缀，由 handler 剥离）。
-func serveAdmin(appDest, stateDir string, col *metrics.Collector, tok *server.TokenStore, servicePort int) error {
+func serveAdmin(appDest, stateDir string, col *metrics.Collector, tok *server.TokenStore, servicePort int, clients *server.ClientRegistry) error {
 	sock := filepath.Join(appDest, "app.sock")
 	_ = os.Remove(sock) // 清理上次遗留
 	ln, err := net.Listen("unix", sock)
@@ -248,6 +250,7 @@ func serveAdmin(appDest, stateDir string, col *metrics.Collector, tok *server.To
 	h := server.NewAdmin("/app/"+appName, server.AdminDeps{
 		Col:           col,
 		Tok:           tok,
+		Clients:       clients,
 		Version:       getenvOr("TRIM_APPVER", appVersion),
 		Hostname:      col.Hostname(),
 		LogPath:       logPath,

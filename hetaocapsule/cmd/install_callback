@@ -19,7 +19,10 @@ RULE_DST="/etc/udev/rules.d/99-hetao-screen.rules"
 # 串口属于 root:dialout 0660，服务用户不在 dialout 组，必须装 udev 规则才能读写。
 # 写 /etc/udev 需要 root：优先用免密 sudo，失败则明确提示用户手动执行一条命令。
 install_screen_udev() {
-    [ -f "${RULE_SRC}" ] || return 0
+    if [ ! -f "${RULE_SRC}" ]; then
+        echo "小屏 udev 规则缺失，跳过串口权限配置：${RULE_SRC}"
+        return 0
+    fi
     if [ "$(id -u)" = "0" ]; then
         install -m 0644 "${RULE_SRC}" "${RULE_DST}" >/dev/null 2>&1 &&
             udevadm control --reload-rules >/dev/null 2>&1 &&

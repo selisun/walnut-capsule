@@ -985,11 +985,45 @@ fn sibling(name: &str) -> Option<PathBuf> {
     Some(exe.parent()?.join(name))
 }
 
+/// 把内嵌核心写到用户临时目录，返回 (路径, 是否临时文件)。
+///
+/// 文件名带进程号 + 随机后缀，并用 `create_new` 原子创建：
+/// 既避免与其他实例互相覆盖，也避免同名文件被他人预先占用（TOCTOU）。
+fn write_embedded_core() -> Option<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    use std::io::Write;
+
+    for _ in 0..8 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        let path =
+            std::env::temp_dir().join(format!("hetao-capsule-setup-{:016x}.exe", h.finish()));
+        let Ok(mut f) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        else {
+            continue;
+        };
+        if f.write_all(EMBEDDED_CORE).is_ok() {
+            return Some(path);
+        }
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    None
+}
+
 fn resolve_core() -> Option<(PathBuf, bool)> {
     if !EMBEDDED_CORE.is_empty() {
-        let path =
-            std::env::temp_dir().join(format!("hetao-capsule-setup-{}.exe", std::process::id()));
-        if std::fs::write(&path, EMBEDDED_CORE).is_ok() {
+        if let Some(path) = write_embedded_core() {
             return Some((path, true));
         }
     }
@@ -1081,6 +1115,13 @@ unsafe fn set_dir_visible(ui: &Ui, visible: bool) {
 }
 
 unsafe fn begin_install(ui: &mut Ui, hwnd: HWND) {
+    let dir = ui.dir.trim().trim_end_matches(['\\', '/']);
+    // 路径会整体拼进 Inno 命令行；既不允许闭合引号，也不允许换行拆参数。
+    // 末尾反斜杠也不保留：`"C:\dir\"` 会把收尾引号转义掉。
+    if dir.is_empty() || dir.contains(['"', '\r', '\n']) {
+        ui.error = "安装路径不合法：不能为空、不能包含引号或换行".into();
+        return;
+    }
     let Some((core, temp)) = resolve_core() else {
         ui.error = "找不到安装核心文件，请重新下载安装程序".into();
         return;
@@ -1100,7 +1141,7 @@ unsafe fn begin_install(ui: &mut Ui, hwnd: HWND) {
     }
     let args = format!(
         "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=\"{}\" /TASKS=\"{}\"",
-        ui.dir,
+        dir,
         tasks.join(",")
     );
     match start_process(&core, &args) {

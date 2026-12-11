@@ -26,6 +26,8 @@ const TIMEOUT_MS: i32 = 5_000;
 pub struct Release {
     pub version: String,
     pub url: String,
+    /// 安装包 SHA256（小写十六进制，64 位）。清单提供则下载后强制校验。
+    pub sha256: Option<String>,
     #[allow(dead_code)] // 预留给后续在关于页展开更新说明
     pub notes: String,
 }
@@ -91,7 +93,7 @@ pub fn start_download() {
     std::thread::spawn(move || {
         let result = (|| -> Result<PathBuf, String> {
             let dest = download_dir().join(file_name_for(&rel));
-            http_download(&rel.url, &dest)?;
+            http_download(&rel.url, &dest, rel.sha256.as_deref())?;
             Ok(dest)
         })();
         if let Ok(mut g) = DOWNLOAD.lock() {
@@ -205,9 +207,20 @@ fn parse_release(body: &str) -> Result<Release, String> {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
+    let sha256 = match v.get("sha256").and_then(|x| x.as_str()) {
+        Some(raw) => {
+            let s = raw.trim().to_ascii_lowercase();
+            if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("清单 sha256 格式不合法".to_string());
+            }
+            Some(s)
+        }
+        None => None,
+    };
     Ok(Release {
         version: version.to_string(),
         url: url.to_string(),
+        sha256,
         notes,
     })
 }
@@ -330,8 +343,9 @@ fn http_get(url: &str) -> Result<String, String> {
 }
 
 /// WinHTTP 流式下载二进制到 `dest`；失败时删除半截文件。
-/// 下载后校验 PE 的 MZ 头，避免把错误页面存成 .exe。
-fn http_download(url: &str, dest: &Path) -> Result<(), String> {
+/// 边下边算 SHA256：清单给了摘要就必须一致，否则删除并报错；
+/// 没给摘要时退回 MZ 头校验，避免把错误页面存成 .exe。
+fn http_download(url: &str, dest: &Path, expected_sha256: Option<&str>) -> Result<(), String> {
     use std::io::{Read, Write};
     let (host, path) = split_url(url)?;
     let agent = wide("HetaoCapsule-UpdateCheck/1.0");
@@ -377,6 +391,7 @@ fn http_download(url: &str, dest: &Path) -> Result<(), String> {
                     let file =
                         std::fs::File::create(dest).map_err(|e| format!("创建文件失败：{e}"))?;
                     let mut writer = std::io::BufWriter::new(file);
+                    let mut hasher = crate::sha256::Sha256::new();
                     let mut total: u64 = 0;
                     loop {
                         let mut buf = [0u8; 64 * 1024];
@@ -397,6 +412,7 @@ fn http_download(url: &str, dest: &Path) -> Result<(), String> {
                         writer
                             .write_all(&buf[..read as usize])
                             .map_err(|e| format!("写入文件失败：{e}"))?;
+                        hasher.update(&buf[..read as usize]);
                         total += read as u64;
                         if total > 512 * 1024 * 1024 {
                             return Err("安装包异常过大".to_string());
@@ -405,6 +421,12 @@ fn http_download(url: &str, dest: &Path) -> Result<(), String> {
                     writer.flush().map_err(|e| format!("写入文件失败：{e}"))?;
                     if total == 0 {
                         return Err("下载内容为空".to_string());
+                    }
+                    let actual = hasher.finish_hex();
+                    if let Some(want) = expected_sha256 {
+                        if !actual.eq_ignore_ascii_case(want) {
+                            return Err(format!("安装包 SHA256 校验失败（实际 {actual}）"));
+                        }
                     }
                     Ok(())
                 })();
@@ -456,6 +478,19 @@ mod tests {
         assert_eq!(rel.version, "0.3.20");
         assert_eq!(rel.url, "https://x/download");
         assert_eq!(rel.notes, "修了点东西");
+        assert_eq!(rel.sha256, None);
+    }
+
+    #[test]
+    fn parses_sha256_and_normalizes_case() {
+        let rel = parse_release(
+            r#"{"version":"0.3.20","url":"https://x/a.exe","sha256":"AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899"}"#,
+        )
+        .expect("parse");
+        assert_eq!(
+            rel.sha256.as_deref(),
+            Some("aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899")
+        );
     }
 
     #[test]
@@ -463,6 +498,11 @@ mod tests {
         assert!(parse_release(r#"{"url":"https://x"}"#).is_err());
         assert!(parse_release(r#"{"version":"1.0.0"}"#).is_err());
         assert!(parse_release("not json").is_err());
+        assert!(parse_release(r#"{"version":"1.0.0","url":"https://x","sha256":"abc"}"#).is_err());
+        assert!(parse_release(
+            r#"{"version":"1.0.0","url":"https://x","sha256":"zzbbccddeeff00112233445566778899aabbccddeeff00112233445566778899"}"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -489,12 +529,14 @@ mod tests {
         let plain = Release {
             version: "0.3.20".into(),
             url: "https://x/download".into(),
+            sha256: None,
             notes: String::new(),
         };
         assert_eq!(file_name_for(&plain), "hetao-capsule-setup-0.3.20.exe");
         let exe = Release {
             version: "0.3.20".into(),
             url: "https://x/files/hetao-capsule-setup-0.3.20.exe?src=app".into(),
+            sha256: None,
             notes: String::new(),
         };
         assert_eq!(file_name_for(&exe), "hetao-capsule-setup-0.3.20.exe");
