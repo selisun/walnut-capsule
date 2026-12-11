@@ -4,6 +4,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +24,9 @@ type Collector struct {
 	net      *netSampler
 	traffic  *trafficStore
 	hostname string
+
+	started    atomic.Int64 // 采集循环启动的 Unix 秒；0=未启动
+	lastSample atomic.Int64 // 最近一次快速采样完成的 Unix 秒；0=尚未采样
 }
 
 func NewCollector(stateDir string) *Collector {
@@ -68,12 +72,14 @@ func readHostname(proc string) string {
 // Run 启动后台采样循环（不阻塞）。
 func (c *Collector) Run() {
 	log.Printf("host: %q", c.hostname)
+	c.started.Store(time.Now().Unix())
 	// 启动即采一轮，避免接口返回空数据。
 	c.cpu.sample()
 	c.mem.sample()
 	c.disk.sampleRates()
 	c.net.sample()
 	c.gpu.sample()
+	c.lastSample.Store(time.Now().Unix())
 	go c.disk.sampleStatus() // 启动时也按铁律探测一轮
 	c.disk.sampleCapacity()  // 启动即解析挂载表采一轮容量
 
@@ -82,6 +88,7 @@ func (c *Collector) Run() {
 		c.mem.sample()
 		c.disk.sampleRates()
 		c.net.sample()
+		c.lastSample.Store(time.Now().Unix())
 	})
 	go loop(gpuInterval, c.gpu.sample)
 	go loop(diskStatusInterval, func() {
@@ -124,6 +131,18 @@ func (c *Collector) Hostname() string { return c.hostname }
 
 // GPUStatus 返回显卡采集状态短文案（管理页展示，说明为什么没有显卡数据）。
 func (c *Collector) GPUStatus() string { return c.gpu.Status() }
+
+// Running 返回采集循环是否已启动。
+func (c *Collector) Running() bool { return c.started.Load() > 0 }
+
+// LastSampleAgo 返回距离最近一次快速采样完成的秒数；尚未采样返回 -1。
+func (c *Collector) LastSampleAgo() int64 {
+	t := c.lastSample.Load()
+	if t == 0 {
+		return -1
+	}
+	return int64(time.Since(time.Unix(t, 0)).Seconds())
+}
 
 // SetNetIface 运行时切换手动指定网卡（空串恢复自动选择）。
 func (c *Collector) SetNetIface(name string) { c.net.setTarget(name) }

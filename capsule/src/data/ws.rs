@@ -144,6 +144,18 @@ fn sleep_or_shutdown(
     false
 }
 
+/// 自报设备名与版本，NAS 管理页“连接管理”据此显示是哪台电脑。
+/// 旧版 NAS 会忽略未知 type，不影响连接。
+fn hello_msg() -> String {
+    let device = std::env::var("COMPUTERNAME").unwrap_or_default();
+    serde_json::json!({
+        "type": "hello",
+        "device": device,
+        "version": env!("CARGO_PKG_VERSION")
+    })
+    .to_string()
+}
+
 fn subscribe_msg(detail: Detail) -> String {
     match detail {
         Detail::Collapsed => serde_json::json!({
@@ -218,6 +230,10 @@ fn session(
     if let MaybeTlsStream::Plain(tcp) = ws.get_mut() {
         let _ = tcp.set_read_timeout(Some(READ_TIMEOUT));
         let _ = tcp.set_nodelay(true);
+    }
+    // 先自报设备身份，再订阅指标；失败与订阅失败同样视为连接失效。
+    if ws.send(Message::Text(hello_msg())).is_err() {
+        return SessionEnd::Reconnect;
     }
     if ws.send(Message::Text(subscribe_msg(*detail))).is_err() {
         return SessionEnd::Reconnect;

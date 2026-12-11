@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -29,13 +30,15 @@ type Server struct {
 	screen   ScreenDeps
 	upgrader websocket.Upgrader
 	conns    int32
+	clients  *ClientRegistry
 }
 
 func New(col *metrics.Collector, tok *TokenStore, screen ScreenDeps) *Server {
 	return &Server{
-		col:    col,
-		tok:    tok,
-		screen: screen,
+		col:     col,
+		tok:     tok,
+		screen:  screen,
+		clients: NewClientRegistry(),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 4096,
@@ -51,6 +54,9 @@ func New(col *metrics.Collector, tok *TokenStore, screen ScreenDeps) *Server {
 		},
 	}
 }
+
+// Clients 暴露连接登记表，供管理页展示与断开/禁用（与 WS 服务共用同一份状态）。
+func (s *Server) Clients() *ClientRegistry { return s.clients }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -109,6 +115,9 @@ type subscribeMsg struct {
 	Type     string   `json:"type"`
 	Metrics  []string `json:"metrics"`
 	Interval int      `json:"interval"` // 毫秒
+	// hello：新版电脑端自报设备名与版本，便于管理页识别；旧版不发送。
+	Device  string `json:"device"`
+	Version string `json:"version"`
 }
 
 // subscription 单连接订阅状态，readPump 写、writePump 读。
@@ -172,6 +181,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	// 被管理员禁用的电脑端直接拒绝；403 会让新版客户端进入“认证失败”并停止重连。
+	ip := remoteIP(r)
+	if s.clients.IsBlocked(ip) {
+		log.Printf("ws: 拒绝已禁用的电脑端 %s", ip)
+		http.Error(w, "blocked by admin", http.StatusForbidden)
+		return
+	}
 	// 连接上限：每连接 2 goroutine + 读/写缓冲，15MB 限额下不能无限接。
 	if atomic.AddInt32(&s.conns, 1) > wsMaxConns {
 		atomic.AddInt32(&s.conns, -1)
@@ -186,14 +202,23 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	// 登记在线电脑端；管理员断开时通过 closeFn 立即关闭连接。
+	id := s.clients.Register(ip, func() {
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "kicked by admin"),
+			time.Now().Add(time.Second))
+		_ = conn.Close()
+	})
+	defer s.clients.Unregister(id)
+
 	sub := newSubscription()
 	done := make(chan struct{})
 
 	go s.wsWritePump(conn, sub, done, tokenChanged)
-	s.wsReadPump(conn, sub, done)
+	s.wsReadPump(conn, sub, done, id)
 }
 
-func (s *Server) wsReadPump(conn *websocket.Conn, sub *subscription, done chan<- struct{}) {
+func (s *Server) wsReadPump(conn *websocket.Conn, sub *subscription, done chan<- struct{}, id string) {
 	defer close(done)
 	conn.SetReadLimit(4096)
 	// 心跳：客户端每 45 秒收到 ping 并自动回 pong；60 秒没 pong 视为半开连接。
@@ -207,8 +232,16 @@ func (s *Server) wsReadPump(conn *websocket.Conn, sub *subscription, done chan<-
 		if err := conn.ReadJSON(&m); err != nil {
 			return // 对端关闭、超时或协议错误
 		}
-		if m.Type == "subscribe" {
+		switch m.Type {
+		case "subscribe":
 			sub.update(m)
+			detail := "全部指标"
+			if len(m.Metrics) > 0 {
+				detail = "精简指标"
+			}
+			s.clients.SetDetail(id, detail)
+		case "hello":
+			s.clients.SetHello(id, m.Device, m.Version)
 		}
 	}
 }
@@ -275,4 +308,13 @@ func buildPayload(snap *metrics.Snapshot, prefixes map[string]bool) map[string]a
 		out["traffic"] = snap.Traffic
 	}
 	return out
+}
+
+// remoteIP 取局域网连接的对端 IP；解析失败时原样返回。
+func remoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }

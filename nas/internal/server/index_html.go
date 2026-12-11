@@ -2,7 +2,8 @@ package server
 
 // indexHTML 是 NAS 端管理页（挂在飞牛统一网关的 unix socket 上，网关已校验登录态）。
 // 功能：令牌展示/复制、网卡选择、网卡协商速率手动设置、令牌重置、运行日志。
-// 纯静态内联资源，不引外部依赖，离线可用。
+// 布局：左侧菜单栏 + 右侧内容区，菜单随滚动高亮；电脑客户端引导到官网下载页。
+// 纯静态内联资源，不引外部依赖，离线可用（外链下载除外）。
 const indexHTML = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -11,34 +12,82 @@ const indexHTML = `<!DOCTYPE html>
 <title>核桃胶囊</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:#1f2937;background:linear-gradient(180deg,#f6f8fb 0,#eef1f6 100%);min-height:100vh}
-.wrap{max-width:840px;margin:0 auto;padding:28px 20px 56px}
-/* 顶栏：品牌 + 状态徽章 */
-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:18px;flex-wrap:wrap}
-.brand{display:flex;align-items:center;gap:10px}
-.brand .logo{font-size:20px;font-weight:700;letter-spacing:.5px;color:#111827}
-#brandIcon{width:28px;height:28px;border-radius:8px;flex:none}
-.badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;padding:5px 12px;border-radius:999px;background:#e7f6ec;color:#15803d}
-.badge::before{content:'';width:7px;height:7px;border-radius:50%;background:#22c55e}
-.badge.off{background:#fee2e2;color:#b91c1c}
-.badge.off::before{background:#ef4444}
-.head-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-/* 进程用量胶囊（徽章左侧） */
-.chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;padding:5px 12px;border-radius:999px;background:#eef2f7;color:#475569;font-variant-numeric:tabular-nums}
-.chip .dot{color:#cbd5e1}
-/* 反馈入口：图标 + 文字，放在顶栏右侧 */
-.fb{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;padding:5px 12px;border-radius:999px;background:#eef2f7;color:#475569;text-decoration:none;transition:background .15s,color .15s}
-.fb:hover{background:#e0e7ff;color:#3730a3}
-.fb svg{width:14px;height:14px;flex:none}
-/* 概览信息条 */
-.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:16px}
-.stat{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:12px 14px;box-shadow:0 1px 2px rgba(0,0,0,.03)}
-.stat .k{font-size:12px;color:#9ca3af;margin-bottom:2px}
-.stat .v{font-size:15px;font-weight:600;color:#111827;word-break:break-all}
-/* 卡片网格 */
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+html,body{height:100%}
+body{margin:0;font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:#1f2937;background:linear-gradient(180deg,#f6f8fb 0,#eef1f6 100%);overflow:hidden}
+.shell{display:flex;height:100vh}
+/* 左侧菜单栏 */
+.side{width:220px;flex:none;position:sticky;top:0;height:100vh;display:flex;flex-direction:column;padding:22px 14px 18px;background:rgba(255,255,255,.82);border-right:1px solid #e5e7eb;backdrop-filter:blur(6px)}
+.brand{display:flex;align-items:center;gap:10px;padding:0 8px}
+.brand .logo{font-size:17px;font-weight:700;letter-spacing:.5px;color:#111827}
+#brandIcon{width:30px;height:30px;border-radius:9px;flex:none}
+.menu{display:flex;flex-direction:column;gap:2px;margin-top:24px}
+.menu a{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:10px;color:#4b5563;font-size:14px;text-decoration:none;transition:background .15s,color .15s}
+.menu a svg{width:17px;height:17px;flex:none;color:#94a3b8;transition:color .15s}
+.menu a:hover{background:#eef2f7;color:#111827}
+.menu a:hover svg{color:#64748b}
+.menu a.active{background:#e8f0ff;color:#1d4ed8;font-weight:600}
+.menu a.active svg{color:#1d4ed8}
+/* 右侧内容区 */
+.main{flex:1;min-width:0;height:100vh;overflow-y:auto;padding:26px 34px 60px}
+.content{max-width:860px;margin:0 auto}
+/* 分区：菜单切换显示，不再纵向铺开整页 */
+.sec{display:none;margin-bottom:18px}
+.sec.active{display:block}
+/* 概览页 */
+.ov-head{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:18px}
+.ov-head h1{margin:0;font-size:24px;font-weight:700;letter-spacing:.3px;color:#111827}
+.ov-head p{margin:4px 0 0;font-size:13px;color:#8a93a3}
+button.refresh{display:inline-flex;align-items:center;gap:6px;background:#fff;border:1px solid #e5e7eb;color:#475569;padding:8px 14px;border-radius:10px;font-size:13px}
+button.refresh:hover{background:#f8fafc;color:#111827}
+button.refresh svg{width:14px;height:14px;flex:none}
+.ov-hero{display:flex;align-items:center;gap:18px;padding:18px 22px;margin-bottom:16px;border:1px solid #d8ecdd;border-radius:16px;background:linear-gradient(90deg,#f2faf4,#f8fcf9)}
+.ov-hero .ok{width:52px;height:52px;flex:none;border-radius:14px;background:#12463a;color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(18,70,58,.25)}
+.ov-hero .ok svg{width:26px;height:26px}
+.ov-hero .txt{flex:1;min-width:0}
+.ov-hero h2{margin:0;font-size:19px;font-weight:700;color:#111827}
+.ov-hero .sub{display:flex;align-items:center;gap:6px;margin-top:2px;font-size:12.5px;color:#6b7280}
+.ov-hero .sub::before{content:'';width:7px;height:7px;border-radius:50%;background:#22c55e;flex:none}
+.ov-hero .nums{display:flex;align-items:center;flex:none}
+.ov-hero .num{padding:0 22px;border-left:1px solid #e2eee5;text-align:center}
+.ov-hero .num:first-child{border-left:0}
+.ov-hero .num .k{font-size:12px;color:#8a93a3}
+.ov-hero .num .v{font-size:20px;font-weight:700;line-height:1.3;color:#111827}
+.ov-hero .num .v small{margin-left:2px;font-size:12px;font-weight:600;color:#6b7280}
+.ov-hero.err{border-color:#f3d5d5;background:linear-gradient(90deg,#fdf3f3,#fefafa)}
+.ov-hero.err .ok{background:#7f1d1d;box-shadow:0 2px 6px rgba(127,29,29,.25)}
+.ov-hero.err .sub::before{background:#ef4444}
+.ov-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.ov-card{display:flex;flex-direction:column;background:#fff;border:1px solid #e8ebf0;border-radius:14px;padding:16px 16px 14px;box-shadow:0 1px 3px rgba(0,0,0,.03)}
+.ov-card header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.ov-card h3{margin:0;font-size:14.5px;font-weight:700;color:#111827}
+.ov-card header svg{width:16px;height:16px;color:#9aa3b2}
+.ov-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 0;font-size:13px;color:#6b7280}
+.ov-row .k{display:flex;align-items:center;gap:7px;min-width:0}
+.ov-row .k svg{width:14px;height:14px;flex:none;color:#a3abba}
+.mini-dot{width:7px;height:7px;flex:none;border-radius:50%;background:#22c55e}
+.mini-dot.off{background:#cbd5e1}
+#ovClientName{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ov-row .v{color:#111827;font-weight:600;text-align:right;word-break:break-all}
+.ov-row .v.ok{color:#15803d}
+.ov-row .v.bad{color:#b91c1c}
+.host-name{display:flex;align-items:center;gap:5px;justify-content:flex-end;min-width:0}
+.host-name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+button.copy-mini{flex:none;padding:2px;border-radius:5px;background:none;color:#a3abba;line-height:0}
+button.copy-mini:hover{background:#eef2f7;color:#475569}
+button.copy-mini svg{width:13px;height:13px}
+.gpu-box{display:flex;align-items:center;gap:9px;margin:2px 0 10px;padding:9px 11px;border:1px solid #e1efe6;border-radius:10px;background:#f3faf5}
+.gpu-box .tag{flex:none;font-size:11px;font-weight:700;color:#15803d;background:#dcf3e3;border-radius:6px;padding:3px 7px}
+.gpu-box .t{font-size:12.5px;font-weight:600;color:#374151;white-space:nowrap}
+.gpu-box .s{margin-left:auto;display:flex;align-items:center;gap:5px;font-size:12px;font-weight:600;color:#15803d;white-space:nowrap}
+.gpu-box .s::before{content:'';width:6px;height:6px;border-radius:50%;background:#22c55e}
+.gpu-box .s.bad{color:#b45309}
+.gpu-box .s.bad::before{background:#f59e0b}
+.ov-big{font-size:26px;font-weight:700;line-height:1.1;color:#111827}
+.ov-big small{margin-left:5px;font-size:12.5px;font-weight:500;color:#8a93a3}
+.ov-note{margin-top:auto;padding:9px 11px;border-radius:9px;background:#f6f7f9;font-size:12px;line-height:1.6;color:#8a93a3}
+.ov-foot{margin-top:26px;text-align:center;font-size:12px;color:#aab1bd}
+/* 卡片 */
 .card{background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:18px 20px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
-.card.wide{grid-column:1/-1}
 .card h2{display:flex;align-items:center;gap:8px;margin:0 0 6px;font-size:15px;font-weight:700;color:#111827}
 .card h2 .ic{width:18px;height:18px;color:#1e90ff;flex:none}
 .hint{margin:0 0 12px;color:#6b7280;font-size:13px}
@@ -46,9 +95,129 @@ header{display:flex;align-items:center;justify-content:space-between;gap:12px;ma
 /* 下载提示：未签名 exe 的安全说明 */
 .notice{margin-top:10px;padding:10px 12px;border:1px solid #fde68a;background:#fffbeb;border-radius:10px;color:#92400e;font-size:12px;line-height:1.7}
 .notice b{color:#92400e}
-/* 令牌卡：令牌文本 + 复制 */
+/* 令牌与安全 */
+.tok-main{background:linear-gradient(180deg,#f7fbf8,#fff 140px);border-color:#e3ece6}
+.tok-card-head{display:flex;align-items:center;gap:12px;margin-bottom:16px}
+.tok-card-head .ic{width:42px;height:42px;flex:none;border-radius:12px;background:#12463a;color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(18,70,58,.22)}
+.tok-card-head .ic svg{width:20px;height:20px}
+.tok-card-head h2{display:block;margin:0;font-size:16px;font-weight:700;color:#111827}
+.tok-card-head p{margin:2px 0 0;font-size:12.5px;color:#8a93a3}
 .token-row{display:flex;gap:10px;align-items:center}
-code#token{flex:1;min-width:0;font:15px/1.4 ui-monospace,Consolas,monospace;background:#f6f7f9;border:1px solid #e5e7eb;border-radius:8px;padding:10px 12px;word-break:break-all;user-select:all}
+.tok-field{flex:1;min-width:0;display:flex;align-items:center;gap:9px;height:44px;padding:0 13px;border:1px solid #e0e4ea;border-radius:10px;background:#fff}
+.tok-field svg{width:16px;height:16px;flex:none;color:#9aa3b2}
+code#tokenText{flex:1;min-width:0;font:14px/1.4 ui-monospace,Consolas,monospace;color:#111827;background:none;border:0;padding:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;user-select:all}
+button.tok-show,button.tok-copy{height:44px;padding:0 20px;font-size:13.5px;border-radius:10px}
+button.tok-show{background:#fff;border:1px solid #e0e4ea;color:#374151}
+button.tok-show:hover{background:#f8fafc;color:#111827}
+button.tok-copy{background:#12463a}
+button.tok-copy:hover{background:#0e392f}
+.tok-note{display:flex;align-items:flex-start;gap:7px;margin:13px 0 0;font-size:12.5px;line-height:1.6;color:#8a93a3}
+.tok-note svg{width:14px;height:14px;flex:none;margin-top:2px}
+.tok-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px}
+.tok-panel{background:#fff;border:1px solid #e8ebf0;border-radius:14px;padding:16px 18px}
+.tok-panel header{display:flex;align-items:center;justify-content:space-between;margin-bottom:13px}
+.tok-panel h3{margin:0;font-size:14px;font-weight:700;color:#111827}
+.tok-panel header svg{width:16px;height:16px;color:#9aa3b2}
+.tok-steps,.tok-checks{display:flex;flex-direction:column;gap:12px}
+.tok-step{display:flex;align-items:center;gap:10px;font-size:13px;color:#475569}
+.tok-step .n{width:22px;height:22px;flex:none;display:flex;align-items:center;justify-content:center;border-radius:6px;background:#f1f3f7;font-size:11.5px;font-weight:700;color:#9aa3b2}
+.tok-step b{color:#111827;font-weight:600}
+.tok-check{display:flex;align-items:center;gap:9px;font-size:13px;color:#475569}
+.tok-check svg{width:15px;height:15px;flex:none;color:#15803d}
+.tok-reset{display:flex;align-items:center;gap:12px;margin-top:14px;padding:14px 16px;background:#fdf4f4;border:1px solid #f5dcdc;border-radius:14px}
+.tok-reset .ic{width:38px;height:38px;flex:none;border-radius:10px;background:#fbe4e4;color:#dc2626;display:flex;align-items:center;justify-content:center}
+.tok-reset .ic svg{width:19px;height:19px}
+.tok-reset .txt{flex:1;min-width:0}
+.tok-reset h3{margin:0;font-size:14px;font-weight:700;color:#8f2222}
+.tok-reset p{margin:2px 0 0;font-size:12.5px;color:#a37575}
+.tok-reset button{flex:none;height:40px;padding:0 20px;border-radius:10px}
+/* 连接管理 */
+.cl-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:16px}
+.cl-stat{display:flex;align-items:center;gap:12px;padding:16px 18px;background:#fff;border:1px solid #e8ebf0;border-radius:14px;box-shadow:0 1px 3px rgba(0,0,0,.03)}
+.cl-stat .ic{width:40px;height:40px;flex:none;border-radius:11px;display:flex;align-items:center;justify-content:center}
+.cl-stat .ic svg{width:19px;height:19px}
+.cl-stat .ic.green{background:#e8f5ed;color:#15803d}
+.cl-stat .ic.blue{background:#e9f1fb;color:#2563eb}
+.cl-stat .ic.orange{background:#fdf0e6;color:#c2410c}
+.cl-stat .k{font-size:12px;color:#8a93a3}
+.cl-stat .v{font-size:20px;font-weight:700;line-height:1.3;color:#111827}
+.cl-stat .v small{font-size:13px;font-weight:600;color:#475569;margin-left:2px}
+.cl-card-head{display:flex;align-items:center;justify-content:space-between;margin:0 0 4px}
+.cl-card-head h3{margin:0;font-size:15px;font-weight:700;color:#111827}
+.cl-card-head svg{width:16px;height:16px;color:#9aa3b2}
+.dev-cell{display:flex;align-items:center;gap:10px}
+.dev-cell .ic{width:31px;height:31px;flex:none;border-radius:8px;background:#f1f3f7;color:#6b7280;display:flex;align-items:center;justify-content:center}
+.dev-cell .ic svg{width:16px;height:16px}
+.dev-cell .dev{display:block;line-height:1.35}
+.pill-ok{display:inline-block;background:#e8f5ed;color:#15803d;font-weight:600;font-size:12px;border-radius:999px;padding:2px 9px}
+.tbl th.act{text-align:right}
+button.tiny.line{background:#fff;border:1px solid #e0e4ea;color:#374151}
+button.tiny.line:hover{background:#f8fafc;color:#111827}
+/* 网络接口 */
+.ne-stats{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:16px}
+.ne-stat{display:flex;align-items:center;gap:12px;padding:15px 18px;border:1px solid #dfeae3;border-radius:16px;background:linear-gradient(120deg,#f3faf5,#f9fcfb)}
+.ne-stat .ic{width:38px;height:38px;flex:none;border-radius:10px;background:#12463a;color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(18,70,58,.2)}
+.ne-stat .ic svg{width:18px;height:18px}
+.ne-stat .k{font-size:12px;color:#8a93a3}
+.ne-stat .v{font-size:19px;font-weight:700;line-height:1.3;color:#111827}
+.ne-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.ne-card{background:#fff;border:1px solid #e8ebf0;border-radius:14px;padding:16px 18px}
+.ne-head{display:flex;align-items:center;gap:9px;margin-bottom:6px}
+.ne-head h3{margin:0;font-size:14px;font-weight:700;color:#111827}
+.ne-num{width:23px;height:23px;flex:none;border-radius:7px;background:#eef1f5;font-size:11.5px;font-weight:700;color:#12463a;display:flex;align-items:center;justify-content:center}
+.ne-card .hint{margin:0 0 13px}
+.ne-label{display:block;margin:0 0 7px;font-size:12.5px;color:#6b7280}
+.ne-row{display:flex;gap:10px;align-items:center}
+.ne-field{flex:1;min-width:0;display:flex;align-items:center;gap:8px;height:44px;padding:0 12px;border:1px solid #e0e4ea;border-radius:10px;background:#fff}
+.ne-field select,.ne-field input,.ne-field input[type=number]{flex:1;min-width:0;border:0;border-radius:0;padding:0;height:100%;font-size:14px;background:none;color:#111827;box-shadow:none}
+.ne-field select:focus,.ne-field input:focus{outline:none}
+.ne-field .unit{flex:none;font-size:12.5px;color:#9aa3b2}
+button.ne-save{flex:none;height:44px;padding:0 20px;border-radius:10px;background:#12463a;font-size:13.5px}
+button.ne-save:hover{background:#0e392f}
+.ne-note{display:flex;align-items:flex-start;gap:7px;margin:12px 0 0;font-size:12.5px;line-height:1.6;color:#8a93a3}
+.ne-note svg{width:14px;height:14px;flex:none;margin-top:2px}
+/* 电脑客户端 */
+.cli-card{background:#fff;border:1px solid #e8ebf0;border-radius:14px;padding:18px 20px}
+.cli-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.cli-head .ic{width:34px;height:34px;flex:none;border-radius:9px;background:#e8f5ed;color:#15803d;display:flex;align-items:center;justify-content:center}
+.cli-head .ic svg{width:17px;height:17px}
+.cli-head h3{margin:0;font-size:14.5px;font-weight:700;color:#111827}
+.cli-desc{margin:0 0 14px;font-size:13px;line-height:1.75;color:#6b7280}
+.cli-box{display:flex;align-items:center;gap:14px;padding:13px 16px;background:#f8fafb;border:1px solid #eef1f5;border-radius:11px}
+.cli-box .t{flex:1;min-width:0}
+.cli-box .t b{display:block;font-size:14px;font-weight:700;color:#111827}
+.cli-box .t span{display:block;margin-top:2px;font-size:12.5px;color:#8a93a3}
+.btn-dark{display:inline-block;border-radius:10px;padding:10px 20px;font-size:13.5px;background:#12463a;color:#fff;text-decoration:none;white-space:nowrap;transition:background .15s}
+.btn-dark:hover{background:#0e392f}
+.cli-warn{margin-top:14px;padding:16px 18px;background:#fffaef;border:1px solid #f6e3bd;border-radius:14px}
+.cli-warn .h{display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:14.5px;font-weight:700;color:#b45309}
+.cli-warn .h svg{width:17px;height:17px;flex:none}
+.cli-warn ul{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:8px}
+.cli-warn li{position:relative;padding-left:14px;font-size:12.8px;line-height:1.7;color:#8a6a35}
+.cli-warn li::before{content:'';position:absolute;left:0;top:8px;width:5px;height:5px;border-radius:50%;background:#d97706}
+.cli-warn b{color:#92400e;font-weight:700}
+/* 关于 */
+.ab-hero{display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding:24px 26px;background:linear-gradient(120deg,#f3faf5,#f9fcfb);border:1px solid #dceade;border-radius:16px;margin-bottom:16px}
+.ab-icon{width:64px;height:64px;flex:none;border-radius:16px;overflow:hidden;background:#12463a;display:flex;align-items:center;justify-content:center;color:#fff;font-size:26px;font-weight:700}
+.ab-icon img{width:100%;height:100%;object-fit:cover;display:block}
+.ab-body{display:flex;flex-direction:column;gap:8px;min-width:0}
+.ab-name{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ab-name h2{margin:0;font-size:24px;font-weight:700;color:#111827}
+.ab-ver{padding:3px 10px;border-radius:999px;background:#fff;border:1px solid #dceade;color:#15803d;font-size:12px;font-weight:600}
+.ab-side{margin-left:auto;flex:none;padding:5px 14px;border-radius:999px;background:#eef7f1;border:1px solid #d6e9dc;color:#15803d;font-size:12.5px;font-weight:600}
+.ab-meta{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px;color:#6b7280}
+.ab-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.ab-card{display:flex;flex-direction:column;gap:12px;padding:18px 20px;min-height:96px;background:#fff;border:1px solid #e8ebf0;border-radius:14px}
+.ab-lbl{display:flex;align-items:center;gap:6px;font-size:11.5px;color:#9ca3af}
+.ab-lbl svg{width:13px;height:13px;flex:none;color:#9ca3af}
+.ab-row{display:flex;align-items:center;gap:8px}
+.ab-val{font-size:14.5px;color:#111827}
+.ab-flex{flex:1;min-width:0}
+.ab-link-teal{color:#0f766e;font-size:13.5px;text-decoration:none;border-bottom:1px solid #b7e0d6;padding-bottom:1px;word-break:break-all}
+.ab-link-teal:hover{color:#0b5f58}
+.ab-btn{width:30px;height:30px;flex:none;margin-left:auto;padding:0;border:1px solid #e2e8f0;border-radius:9px;background:#fff;color:#12463a;display:flex;align-items:center;justify-content:center;cursor:pointer;text-decoration:none;transition:background .15s,border-color .15s}
+.ab-btn:hover{background:#f1f7f3;border-color:#cfe3d7}
+.ab-btn svg{width:15px;height:15px;flex:none}
 button{border:0;border-radius:8px;padding:9px 16px;font-size:14px;background:#2563eb;color:#fff;cursor:pointer;transition:background .15s}
 button:hover{background:#1d4ed8}
 button.danger{background:#dc2626}
@@ -61,108 +230,361 @@ button.small{padding:6px 12px;font-size:13px}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 select{flex:1;min-width:0;padding:9px 12px;border:1px solid #d1d5db;border-radius:8px;font-size:14px;background:#fff}
 input[type=number]{flex:1;min-width:0;padding:9px 12px;border:1px solid #d1d5db;border-radius:8px;font-size:14px;background:#fff;color:#1f2937}
-pre#logs{margin:12px 0 0;padding:12px;background:#0b1020;color:#d1e0ff;border-radius:8px;max-height:280px;overflow:auto;font:12px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap}
+/* 运行日志 */
+.log-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.log-head .t{display:flex;align-items:center;gap:8px}
+.log-head .t svg{width:16px;height:16px;color:#111827}
+.log-head h3{margin:0;font-size:14.5px;font-weight:700;color:#111827}
+.log-state{display:flex;align-items:center;gap:6px;font-size:12.5px;color:#9aa3b2}
+.log-state::before{content:'';width:7px;height:7px;flex:none;border-radius:50%;background:#cbd5e1}
+.log-state.ok{color:#15803d}
+.log-state.ok::before{background:#22c55e}
+.log-state.bad{color:#b91c1c}
+.log-state.bad::before{background:#ef4444}
+.log-panel{display:flex;flex-direction:column;margin-top:14px;padding:14px;background:#0c1424;border-radius:12px;min-height:360px;max-height:calc(100vh - 260px);overflow:auto}
+pre#logText{display:none;flex:1;margin:0;padding:0;background:none;color:#c9d6ee;font:12px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
+.log-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:36px 12px}
+.log-empty .ic{width:52px;height:52px;border-radius:13px;background:#1a2436;color:#8b96ab;display:flex;align-items:center;justify-content:center;margin-bottom:14px}
+.log-empty .ic svg{width:24px;height:24px}
+.log-empty h4{margin:0;font-size:14.5px;font-weight:700;color:#e5e9f2}
+.log-empty p{margin:5px 0 16px;font-size:12.5px;color:#8b96ab}
+button.log-refresh{background:#12463a;color:#fff;padding:8px 16px;border-radius:8px;font-size:13px}
+button.log-refresh:hover{background:#0e392f}
+button.refresh.green{background:#eaf5ee;border:1px solid #d7ebdf;color:#15803d}
+button.refresh.green:hover{background:#e1f1e7;color:#12463a}
+/* 连接管理：在线电脑端表格 */
+.tbl{width:100%;border-collapse:collapse;font-size:13px}
+.tbl th{text-align:left;font-weight:600;color:#6b7280;padding:8px 10px;border-bottom:1px solid #eef1f5;white-space:nowrap}
+.tbl td{padding:10px;border-bottom:1px solid #f3f4f6;vertical-align:middle}
+.tbl tr:last-child td{border-bottom:0}
+.tbl .mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#475569}
+.tbl .dev{font-weight:600;color:#111827}
+.tbl .sub{display:block;font-weight:400;font-size:12px;color:#9ca3af}
+.act{display:flex;gap:6px;justify-content:flex-end}
+button.tiny{padding:4px 10px;font-size:12px;border-radius:7px}
+.empty{padding:18px 4px;color:#9ca3af;font-size:13px}
+.blocked{margin-top:10px;display:flex;flex-direction:column;gap:8px}
+.blocked .rowline{display:flex;align-items:center;gap:10px;font-size:13px;color:#475569}
+.chip-ip{font-family:ui-monospace,Consolas,monospace;font-size:12px;background:#f3f4f6;border-radius:6px;padding:2px 8px}
 .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#111827;color:#fff;padding:9px 16px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;box-shadow:0 4px 12px rgba(0,0,0,.2);z-index:10}
 .toast.show{opacity:1}
-@media (max-width:640px){
-  .stats{grid-template-columns:repeat(2,1fr)}
-  .grid{grid-template-columns:1fr}
+@media (max-width:900px){
+  .shell{display:flex;flex-direction:column;height:100vh}
+  .side{width:auto;height:auto;position:static;z-index:5;flex:none;flex-direction:row;align-items:center;gap:12px;padding:10px 14px;border-right:0;border-bottom:1px solid #e5e7eb;overflow:hidden}
+  .brand{padding:0;flex:none}
+  .brand .logo{display:none}
+  .menu{flex-direction:row;margin:0;overflow-x:auto;flex:1;scrollbar-width:none}
+  .menu::-webkit-scrollbar{display:none}
+  .menu a{white-space:nowrap;padding:7px 10px}
+  .main{flex:1;height:auto;overflow-y:auto;padding:16px 14px 48px}
+  .ov-head{margin-bottom:14px}
+  .ov-head h1{font-size:20px}
+  .ov-hero{flex-wrap:wrap;gap:14px;padding:16px}
+  .ov-hero .nums{width:100%;justify-content:space-between;padding-top:12px;border-top:1px solid #e2eee5}
+  .ov-hero .num{flex:1;padding:0 8px}
+  .ov-grid{grid-template-columns:1fr}
   .token-row{flex-wrap:wrap}
-  code#token{min-width:160px}
+  .tok-field{min-width:200px}
+  .tok-grid{grid-template-columns:1fr}
+  .cl-stats{grid-template-columns:1fr}
+  .ne-stats,.ne-grid{grid-template-columns:1fr}
+  .cli-box{flex-direction:column;align-items:stretch}
+  .btn-dark{text-align:center}
+  .ab-grid{grid-template-columns:1fr}
+}
+/* 窄屏：在线连接表格改为卡片式行，避免操作列被横向截断 */
+@media (max-width:700px){
+  .tbl,.tbl tbody{display:block;width:100%}
+  .tbl thead{display:none}
+  .tbl tr{display:block;border:1px solid #eef1f5;border-radius:10px;padding:10px 12px;margin-bottom:10px}
+  .tbl tr:last-child{margin-bottom:0}
+  .tbl td{display:flex;justify-content:space-between;align-items:center;gap:12px;border:0;padding:3px 0}
+  .tbl td::before{content:attr(data-label);color:#9ca3af;font-size:12px;flex:none}
+  .tbl td.actcell{justify-content:flex-end;padding-top:8px}
+  .tbl td.actcell::before{content:none}
+  .tbl td .sub{text-align:right}
+  .tbl td.value{text-align:right}
 }
 </style>
 </head>
 <body>
-<div class="wrap">
-<header>
+<div class="shell">
+<aside class="side">
   <div class="brand"><img id="brandIcon" src="api/icon" alt="核桃胶囊" onerror="this.style.display='none'"><span class="logo">核桃胶囊</span></div>
-  <div class="head-right">
-    <span class="chip" id="usage">CPU — <span class="dot">·</span> 内存 —</span>
-    <span class="badge" id="badge">连接中</span>
-    <a class="fb" href="https://hetao.mzl.cc/" target="_blank" rel="noopener noreferrer" title="反馈问题">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-4-.9L3 21l1.9-4.6A8.4 8.4 0 0 1 12 3a8.4 8.4 0 0 1 9 8.5z"/><path d="M12 8v4"/><path d="M12 15h.01"/></svg>
-      反馈问题
-    </a>
-  </div>
-</header>
+  <nav class="menu" id="menu">
+    <a href="#overview" class="active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>概览</a>
+    <a href="#security"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 6v6c0 5 3.8 8.7 9 10 5.2-1.3 9-5 9-10V6z"/><path d="M12 8v4m0 3h.01"/></svg>令牌与安全</a>
+    <a href="#clients"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>连接管理</a>
+    <a href="#network"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="5" width="22" height="14" rx="2"/><path d="M7 9h2m4 0h4M7 13h2m4 0h4"/></svg>网络接口</a>
+    <a href="#logs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>运行日志</a>
+    <a href="#client"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>电脑客户端</a>
+    <a href="#about"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>关于</a>
+  </nav>
+</aside>
 
-<div class="stats" id="stats">
-  <div class="stat"><div class="k">主机名</div><div class="v" id="stHost">—</div></div>
-  <div class="stat"><div class="k">版本</div><div class="v" id="stVer">—</div></div>
-  <div class="stat"><div class="k">已运行</div><div class="v" id="stUp">—</div></div>
-  <div class="stat"><div class="k">服务端口</div><div class="v" id="stPort">—</div></div>
-  <div class="stat"><div class="k">显卡采集</div><div class="v" id="stGpu">—</div></div>
-</div>
-
-<div class="grid">
-<section class="card wide">
-<h2><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>配对令牌</h2>
-<p class="hint">在电脑客户端的设置中填入本令牌，即可连接查看监控数据。</p>
-<div class="token-row">
-  <code id="token">—</code>
-  <button id="showBtn" class="ghost small">显示</button>
-  <button id="copyBtn">复制</button>
-</div>
-<p class="hint small">令牌默认打码，点“显示/复制”需当前用户为管理员。复制后粘贴到电脑客户端“设置 NAS 连接”的配对令牌一栏。</p>
-</section>
-
-<section class="card">
-<h2><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>电脑客户端</h2>
-<p class="hint">在 Windows 电脑上安装“核桃胶囊”客户端，填入本页的配对令牌即可实时查看 NAS 状态。</p>
-<div class="row" style="justify-content:space-between">
+<main class="main">
+<div class="content">
+<section class="sec active" id="overview">
+<div class="ov-head">
   <div>
-    <div style="font-weight:600;color:#111827">Windows 版 <span id="cliVer" style="color:#6b7280;font-weight:400"></span></div>
-    <div class="hint small" id="cliSize" style="margin-top:2px"></div>
+    <h1>概览</h1>
+    <p>采集服务运行状态与系统信息</p>
   </div>
-  <a id="dlBtn" class="btn" href="api/download">下载安装包</a>
+  <button id="refreshBtn" class="refresh" type="button">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>
+    刷新
+  </button>
 </div>
-<p class="hint small" id="cliSha" style="word-break:break-all"></p>
-<div class="notice" id="cliNotice">
-  <b>下载提示</b>：安装包是未做代码签名的 .exe，浏览器或 Windows 可能提示“此文件不常见”或“已保护你的电脑”。这是未签名的常规提示，并非病毒。<br>
-  核桃胶囊客户端只与局域网内的本台 NAS 通信，不上传任何数据、不监听公网端口，可放心安装。<br>
-  若被拦截：浏览器里点“保留”；Windows 提示里点“更多信息 → 仍要运行”。
+
+<div class="ov-hero" id="ovHero">
+  <div class="ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8.5 12 2.4 2.4 4.6-4.8"/></svg></div>
+  <div class="txt">
+    <h2 id="ovStatusTitle">服务运行中</h2>
+    <div class="sub" id="ovStatusSub">采集服务正常，系统状态良好</div>
+  </div>
+  <div class="nums">
+    <div class="num"><div class="k">已运行</div><div class="v" id="stUp">—</div></div>
+    <div class="num"><div class="k">在线电脑</div><div class="v"><span id="stOnline">—</span><small>台</small></div></div>
+    <div class="num"><div class="k">服务端口</div><div class="v" id="stPort">—</div></div>
+  </div>
+</div>
+
+<div class="ov-grid">
+  <div class="ov-card">
+    <header>
+      <h3>系统信息</h3>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+    </header>
+    <div class="ov-row">
+      <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.6 13.4 12 22l-9-9V4a1 1 0 0 1 1-1h9z"/><circle cx="7.5" cy="7.5" r="1.5"/></svg>主机名</span>
+      <span class="v host-name"><span id="stHost">—</span><button id="copyHost" class="copy-mini" type="button" title="复制主机名"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/></svg></button></span>
+    </div>
+    <div class="ov-row">
+      <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>版本</span>
+      <span class="v" id="stVer">—</span>
+    </div>
+    <div class="ov-row">
+      <span class="k"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="12" rx="2"/><path d="M6 20h12"/></svg>服务端口</span>
+      <span class="v" id="stPortSys">—</span>
+    </div>
+    <div class="ov-note">以上信息来自当前 NAS 设备，配对时请核对主机名与端口。</div>
+  </div>
+
+  <div class="ov-card">
+    <header>
+      <h3>采集状态</h3>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+    </header>
+    <div class="gpu-box">
+      <span class="tag">GPU</span>
+      <span class="t">显卡采集</span>
+      <span class="s" id="ovGpu">—</span>
+    </div>
+    <div class="ov-row"><span class="k">采集服务</span><span class="v" id="ovSvc">—</span></div>
+    <div class="ov-row"><span class="k">数据同步</span><span class="v" id="ovSync">—</span></div>
+    <div class="ov-row"><span class="k">CPU 占用</span><span class="v" id="ovCpu">—</span></div>
+    <div class="ov-row"><span class="k">内存占用</span><span class="v" id="ovMem">—</span></div>
+    <div class="ov-note">采集服务与显卡状态实时更新，异常时请查看运行日志。</div>
+  </div>
+
+  <div class="ov-card">
+    <header>
+      <h3>连接概览</h3>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+    </header>
+    <div class="ov-big"><span id="ovOnline">0</span><small>台电脑在线</small></div>
+    <div class="ov-row">
+      <span class="k"><span class="mini-dot" id="ovClientDot"></span><span id="ovClientName">电脑客户端</span></span>
+      <span class="v ok" id="ovClientState">在线</span>
+    </div>
+    <div class="ov-note">在线电脑数量实时更新。若客户端连接异常，请到「连接管理」查看。</div>
+  </div>
+</div>
+
+<div class="ov-foot">核桃胶囊 NAS · 采集服务状态一览</div>
+</section>
+
+<section class="sec" id="client">
+<div class="ov-head"><div><h1>电脑客户端</h1><p>下载并安装 Windows 客户端，连接本 NAS 查看状态</p></div></div>
+<section class="cli-card">
+  <div class="cli-head"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg></div><h3>电脑客户端</h3></div>
+  <p class="cli-desc">在 Windows 电脑上安装「核桃胶囊」客户端，填入本页的配对令牌即可实时查看 NAS 状态。本次安装需要到官网下载客户端，之后可直接在客户端「关于」页联网检查更新。</p>
+  <div class="cli-box">
+    <div class="t"><b>Windows 版</b><span>本次安装请前往官网下载页</span></div>
+    <a id="dlBtn" class="btn-dark" href="https://hetao.mzl.cc/download" target="_blank" rel="noopener noreferrer">前往官网下载</a>
+  </div>
+</section>
+<div class="cli-warn">
+  <div class="h"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4m0 4h.01"/></svg><span>安装与更新提示</span></div>
+  <ul>
+    <li><b>未签名的常规提示</b>：安装包是未做代码签名的 .exe，浏览器或 Windows 可能提示“此文件不常见”或“已保护你的电脑”。这是未签名的常规提示，并非病毒。</li>
+    <li><b>安全说明</b>：监控数据只与局域网内的本台 NAS 通信，不上传监控数据、不监听公网端口；联网仅用于检查客户端版本更新，可放心安装。</li>
+    <li><b>后续更新</b>：在客户端「关于」页点“检查更新”即可，无需回到本页重新下载。</li>
+    <li><b>若被拦截</b>：浏览器里点“保留”；Windows 提示里点“更多信息 → 仍要运行”。</li>
+  </ul>
 </div>
 </section>
 
+<section class="sec" id="about">
+<div class="ov-head"><div><h1>关于</h1></div></div>
+<section class="ab-hero">
+  <div class="ab-icon"><img src="api/icon" alt="核桃胶囊" onerror="this.style.display='none';this.parentNode.textContent='核'"></div>
+  <div class="ab-body">
+    <div class="ab-name"><h2>核桃胶囊</h2><span class="ab-ver" id="aboutVer">v—</span></div>
+    <div class="ab-meta">
+      <span>作者：蓝胖纸</span>
+    </div>
+  </div>
+  <span class="ab-side">NAS 端</span>
+</section>
+<div class="ab-grid">
+  <div class="ab-card">
+    <div class="ab-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>博客</div>
+    <div class="ab-row"><span class="ab-flex"><a class="ab-link-teal" href="https://blog.mzl.cc/" target="_blank" rel="noopener noreferrer">https://blog.mzl.cc/</a></span><a class="ab-btn" href="https://blog.mzl.cc/" target="_blank" rel="noopener noreferrer" title="打开博客"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M20 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4"/></svg></a></div>
+  </div>
+  <div class="ab-card">
+    <div class="ab-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/><path d="M9 9v11"/></svg>产品定位</div>
+    <div class="ab-val">让 NAS 状态一目了然</div>
+  </div>
+  <div class="ab-card">
+    <div class="ab-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18z"/></svg>官方网站</div>
+    <div class="ab-row"><span class="ab-flex"><a class="ab-link-teal" href="https://hetao.mzl.cc/" target="_blank" rel="noopener noreferrer">https://hetao.mzl.cc/</a></span><a class="ab-btn" href="https://hetao.mzl.cc/" target="_blank" rel="noopener noreferrer" title="打开官网"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M20 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h4"/></svg></a></div>
+  </div>
+  <div class="ab-card">
+    <div class="ab-lbl"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9 9 0 0 1-4-.9L3 21l1.9-4.6A8.4 8.4 0 0 1 12 3a8.4 8.4 0 0 1 9 8.5z"/></svg>问题反馈</div>
+    <div class="ab-row"><span class="ab-val ab-flex">QQ 群 2153084440</span><button class="ab-btn" id="qqCopyBtn" type="button" title="复制群号"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg></button></div>
+  </div>
+</div>
+</section>
+
+<section class="sec" id="clients">
+<div class="ov-head"><div><h1>连接管理</h1><p>查看并管理当前连接到本 NAS 的电脑客户端</p></div>
+<button id="clientRefresh" class="refresh"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>刷新</button></div>
+<div class="cl-stats">
+  <div class="cl-stat"><div class="ic green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></div><div><div class="k">在线客户端</div><div class="v"><span id="clCount">—</span><small>台</small></div></div></div>
+  <div class="cl-stat"><div class="ic blue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg></div><div><div class="k">最长连接时长</div><div class="v" id="clLongest">—</div></div></div>
+  <div class="cl-stat"><div class="ic orange"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></div><div><div class="k">订阅模式</div><div class="v" id="clDetail">—</div></div></div>
+</div>
 <section class="card">
-<h2><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="5" width="22" height="14" rx="2"/><path d="M7 9h2m4 0h4M7 13h2m4 0h4"/></svg>网络接口</h2>
-<p class="hint">选择用于统计速率的物理网卡；选“自动”则由系统按默认路由挑选。</p>
-<div class="row">
-  <select id="ifaceSel"></select>
-  <button id="saveIface">保存</button>
+<div class="cl-card-head"><h3>在线客户端</h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/></svg></div>
+<p class="hint">当前连接到本 NAS 的电脑端。可临时断开某条连接（客户端会自动重连），或按 IP 禁用某台电脑——禁用后该电脑将无法连接，直到在这里解除；解除后需重启该电脑上的客户端才会重新连接。</p>
+<table class="tbl">
+<thead><tr><th>设备</th><th>IP</th><th>版本</th><th>已连接</th><th>订阅</th><th class="act">操作</th></tr></thead>
+<tbody id="clientBody"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+</table>
+<div id="blockedWrap" style="display:none">
+<h2 style="margin-top:18px;font-size:14px"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/></svg>已禁用的电脑</h2>
+<div class="blocked" id="blockedList"></div>
 </div>
-<p class="hint small" id="ifaceEff"></p>
-<p class="hint">网卡协商速率（用于网络环百分比）。WiFi 网卡无法自动读取，可手动填写。</p>
-<div class="row">
-  <input id="speedInp" type="number" min="0" max="400000" step="1" placeholder="协商速率 Mbps（0＝自动识别）" list="speedOpts">
-  <datalist id="speedOpts">
-    <option value="100"></option>
-    <option value="1000"></option>
-    <option value="2500"></option>
-    <option value="10000"></option>
-    <option value="433"></option>
-    <option value="866"></option>
-    <option value="1200"></option>
-    <option value="2400"></option>
-  </datalist>
-  <button id="saveSpeed">保存速率</button>
-</div>
-<p class="hint small" id="speedNote"></p>
+</section>
 </section>
 
-<section class="card wide">
-<h2><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 6v6c0 5 3.8 8.7 9 10 5.2-1.3 9-5 9-10V6z"/><path d="M12 8v4m0 3h.01"/></svg>安全</h2>
-<div class="row" style="justify-content:space-between">
-  <p class="hint" style="margin:0">重置后旧令牌立即失效，所有客户端需用新令牌重新配对。</p>
+<section class="sec" id="network">
+<div class="ov-head"><div><h1>网络接口</h1><p>配置用于统计网络速率的物理网卡与协商速率</p></div></div>
+<div class="ne-stats">
+  <div class="ne-stat"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="5" width="22" height="14" rx="2"/><path d="M7 9h2m4 0h4M7 13h2m4 0h4"/></svg></div><div><div class="k">当前生效网卡</div><div class="v" id="ifaceEff">—</div></div></div>
+  <div class="ne-stat"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg></div><div><div class="k">当前生效速率</div><div class="v" id="speedNote">—</div></div></div>
+</div>
+<div class="ne-grid">
+  <section class="ne-card">
+    <div class="ne-head"><span class="ne-num">1</span><h3>统计网卡</h3></div>
+    <p class="hint">选择用于统计速率的物理网卡。选「自动」则由系统按默认路由挑选。</p>
+    <label class="ne-label" for="ifaceSel">物理网卡</label>
+    <div class="ne-row">
+      <div class="ne-field"><select id="ifaceSel"></select></div>
+      <button id="saveIface" class="ne-save">保存</button>
+    </div>
+    <p class="ne-note"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/></svg><span>网卡变更后，网络速率统计将从新选中的网卡读取。</span></p>
+  </section>
+  <section class="ne-card">
+    <div class="ne-head"><span class="ne-num">2</span><h3>网卡协商速率</h3></div>
+    <p class="hint">用于计算网络环百分比。WiFi 网卡无法自动读取，可手动填写。</p>
+    <label class="ne-label" for="speedInp">协商速率</label>
+    <div class="ne-row">
+      <div class="ne-field">
+        <input id="speedInp" type="number" min="0" max="400000" step="1" placeholder="0" list="speedOpts">
+        <span class="unit">Mbps</span>
+      </div>
+      <datalist id="speedOpts">
+        <option value="100"></option>
+        <option value="1000"></option>
+        <option value="2500"></option>
+        <option value="10000"></option>
+        <option value="433"></option>
+        <option value="866"></option>
+        <option value="1200"></option>
+        <option value="2400"></option>
+      </datalist>
+      <button id="saveSpeed" class="ne-save">保存速率</button>
+    </div>
+    <p class="ne-note"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/></svg><span>填写值应与网卡实际协商速率一致，以保证统计准确。</span></p>
+  </section>
+</div>
+</section>
+
+<section class="sec" id="security">
+<div class="ov-head"><div><h1>令牌与安全</h1><p>在电脑客户端的设置中填入本令牌，即可连接查看监控数据。</p></div></div>
+<section class="card tok-main">
+  <div class="tok-card-head">
+    <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></div>
+    <div><h2>当前配对令牌</h2><p>仅管理员可查看完整令牌</p></div>
+  </div>
+  <div class="token-row">
+    <div class="tok-field">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      <code id="tokenText">—</code>
+    </div>
+    <button id="showBtn" class="tok-show">显示</button>
+    <button id="copyBtn" class="tok-copy">复制</button>
+  </div>
+  <p class="tok-note"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/></svg><span>令牌默认打码，点「显示 / 复制」需当前用户为管理员。复制后粘贴到电脑客户端「设置 NAS 连接」的配对令牌一栏。</span></p>
+</section>
+<div class="tok-grid">
+  <section class="tok-panel">
+    <header><h3>如何使用令牌</h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/></svg></header>
+    <div class="tok-steps">
+      <div class="tok-step"><span class="n">1</span><span>点击 <b>复制</b> 获取当前配对令牌</span></div>
+      <div class="tok-step"><span class="n">2</span><span>打开电脑客户端，进入 <b>设置 NAS 连接</b></span></div>
+      <div class="tok-step"><span class="n">3</span><span>粘贴到 <b>配对令牌</b> 一栏并保存即可连接</span></div>
+    </div>
+  </section>
+  <section class="tok-panel">
+    <header><h3>安全提示</h3><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 6v6c0 5 3.8 8.7 9 10 5.2-1.3 9-5 9-10V6z"/><path d="M12 8v4m0 3h.01"/></svg></header>
+    <div class="tok-checks">
+      <div class="tok-check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg><span>令牌默认打码，防止他人窥视</span></div>
+      <div class="tok-check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg><span>显示与复制操作需要管理员权限</span></div>
+      <div class="tok-check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg><span>请妥善保管，避免泄露给他人</span></div>
+    </div>
+  </section>
+</div>
+<section class="tok-reset">
+  <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4m0 4h.01"/></svg></div>
+  <div class="txt"><h3>重置令牌</h3><p>重置后旧令牌立即失效，所有客户端需用新令牌重新配对。</p></div>
   <button id="resetBtn" class="danger">重置令牌</button>
-</div>
+</section>
 </section>
 
-<section class="card wide">
-<h2><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>运行日志<button id="logBtn" class="ghost small" style="margin-left:auto">刷新日志</button></h2>
-<pre id="logs">点击“刷新日志”加载…</pre>
+<section class="sec" id="logs">
+<div class="ov-head"><div><h1>运行日志</h1><p>查看采集服务的运行记录，排查连接与采集问题</p></div>
+<button id="logBtn" class="refresh green"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6M1 20v-6h6"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>刷新日志</button></div>
+<section class="card">
+<div class="log-head">
+  <div class="t"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg><h3>日志输出</h3></div>
+  <div class="log-state" id="logStatus">等待加载</div>
+</div>
+<div class="log-panel">
+  <pre id="logText"></pre>
+  <div class="log-empty" id="logEmpty">
+    <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 15h6"/></svg></div>
+    <h4>暂无日志</h4>
+    <p>点击右上角「刷新日志」加载运行日志</p>
+    <button id="logEmptyBtn" class="log-refresh">刷新日志</button>
+  </div>
+</div>
+</section>
 </section>
 </div>
+</main>
 </div>
 <div class="toast" id="toast"></div>
 <script>
@@ -174,10 +596,12 @@ function toast(msg){
   setTimeout(function(){ t.className = 'toast'; }, 1600);
 }
 function fmtDur(s){
+  s = s | 0;
   var d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60);
   if (d > 0) return d + '天' + h + '小时';
   if (h > 0) return h + '小时' + m + '分';
-  return m + '分';
+  if (m > 0) return m + '分';
+  return s + '秒';
 }
 function fmtBytes(n){
   if (!n) return '';
@@ -191,11 +615,11 @@ var tokenPlain = '';
 var effIface = '';
 function setTokenMasked(m){
   tokenPlain = '';
-  document.getElementById('token').textContent = m || '—';
+  document.getElementById('tokenText').textContent = m || '—';
 }
 function setTokenPlain(t){
   tokenPlain = t || '';
-  document.getElementById('token').textContent = tokenPlain || '—';
+  document.getElementById('tokenText').textContent = tokenPlain || '—';
 }
 function ensureTokenPlain(){
   if (tokenPlain) return Promise.resolve(tokenPlain);
@@ -205,14 +629,28 @@ function ensureTokenPlain(){
 document.getElementById('showBtn').onclick = function(){
   ensureTokenPlain().then(function(){ toast('已显示'); }, function(){ toast('需要管理员权限'); });
 };
-function loadState(){
+function loadState(silent){
   fetch(api('/api/state')).then(function(r){ return r.json(); }).then(function(s){
     document.getElementById('stHost').textContent = s.hostname || '—';
     document.getElementById('stVer').textContent = s.version || '—';
+    var abVer = 'v' + (s.version || '—');
+    document.getElementById('aboutVer').textContent = abVer;
     document.getElementById('stUp').textContent = fmtDur(s.uptime_sec || 0);
     document.getElementById('stPort').textContent = s.service_port || '—';
-    document.getElementById('stGpu').textContent = s.gpu_status || '—';
-    setTokenMasked(s.token_masked);
+    document.getElementById('stPortSys').textContent = s.service_port || '—';
+    var online = s.clients_online || 0;
+    document.getElementById('stOnline').textContent = online;
+    document.getElementById('ovOnline').textContent = online;
+    var gpu = s.gpu_status || '—';
+    var gpuEl = document.getElementById('ovGpu');
+    gpuEl.textContent = gpu;
+    gpuEl.className = 's' + (gpu === '正常' || gpu === '部分可用' ? '' : ' bad');
+    setServiceState(true, s);
+    loadOverviewClients();
+    if (!tokenPlain) setTokenMasked(s.token_masked);
+    document.getElementById('ifaceEff').textContent = s.iface_effective || '未知';
+    document.getElementById('speedNote').textContent = (s.iface_effective && s.speed_effective) ? (s.speed_effective + ' Mbps') : '未知';
+    if (silent) return; // 后台轮询只刷新状态，不改动用户正在编辑的设置项
     var sel = document.getElementById('ifaceSel');
     sel.innerHTML = '';
     var optAuto = document.createElement('option');
@@ -224,52 +662,93 @@ function loadState(){
       sel.appendChild(o);
     });
     sel.value = s.iface || '';
-    document.getElementById('ifaceEff').textContent = '当前生效网卡：' + (s.iface_effective || '未知');
     // 协商速率：手动值按网卡存；WiFi 网卡读不到时由用户填写
     effIface = s.iface_effective || '';
     var speeds = s.net_speeds || {};
     document.getElementById('speedInp').value = (effIface && speeds[effIface]) ? speeds[effIface] : '';
-    if (effIface) {
-      var sp = s.speed_effective || 0;
-      document.getElementById('speedNote').textContent = '当前生效网卡 ' + effIface + ' 的速率：' + (sp ? (sp + ' Mbps') : '未知（未识别到协商速率）');
-    } else {
-      document.getElementById('speedNote').textContent = '未识别到生效网卡，暂时无法设置速率。';
-    }
-    // 电脑客户端安装包信息
-    document.getElementById('cliVer').textContent = s.client_version ? ('v' + s.client_version) : '';
-    if (s.client_available) {
-      document.getElementById('cliSize').textContent = fmtBytes(s.client_size);
-      document.getElementById('cliSha').textContent = 'SHA256：' + (s.client_sha256 || '');
-    } else {
-      document.getElementById('cliSize').textContent = '安装包未随本应用提供';
-      document.getElementById('dlBtn').style.display = 'none';
-      document.getElementById('cliNotice').style.display = 'none';
-    }
-  }).catch(function(){ toast('加载状态失败'); });
+  }).catch(function(){ setServiceState(false); if (!silent) toast('加载状态失败'); });
 }
-function setBadge(ok){
-  var b = document.getElementById('badge');
-  b.textContent = ok ? '运行中' : '连接异常';
-  b.className = ok ? 'badge' : 'badge off';
+// 服务状态以采集器真实运行情况为准：启动且有新鲜采样才算正常
+function setServiceState(apiOk, s){
+  var running = !!(apiOk && s && s.collector_running);
+  var age = (s && typeof s.last_sample_sec === 'number') ? s.last_sample_sec : -1;
+  var fresh = running && age >= 0 && age <= 5;
+  var ok = running && fresh;
+  document.getElementById('ovHero').classList.toggle('err', !ok);
+  document.getElementById('ovStatusTitle').textContent = ok ? '服务运行中' : '服务运行异常';
+  document.getElementById('ovStatusSub').textContent = ok ? '采集服务正常，系统状态良好'
+    : (!apiOk ? '无法连接采集服务，请稍后刷新'
+      : (!running ? '采集循环未启动，请查看运行日志'
+        : '采集数据未更新，请查看运行日志'));
+  var svc = document.getElementById('ovSvc');
+  svc.textContent = running ? '已启动' : '未启动';
+  svc.className = 'v ' + (running ? 'ok' : 'bad');
+  var sync = document.getElementById('ovSync');
+  sync.textContent = fresh ? '正常' : (age < 0 ? '等待首采' : '数据延迟');
+  sync.className = 'v ' + (fresh ? 'ok' : 'bad');
 }
-// 本应用进程的 CPU / 内存用量（徽章左侧）
+// 连接概览：显示在线电脑的设备名（取第一条，多台时附数量）
+function loadOverviewClients(){
+  fetch(api('/api/clients')).then(function(r){ if (!r.ok) throw 0; return r.json(); }).then(function(o){
+    var active = o.active || [];
+    var el = document.getElementById('ovClientName');
+    var st = document.getElementById('ovClientState');
+    var dot = document.getElementById('ovClientDot');
+    if (!active.length) {
+      el.textContent = '暂无在线电脑';
+      st.textContent = '离线';
+      st.className = 'v';
+      dot.className = 'mini-dot off';
+      return;
+    }
+    var name = active[0].device || '未知设备';
+    if (active.length > 1) name += ' 等 ' + active.length + ' 台';
+    el.textContent = name;
+    st.textContent = '在线';
+    st.className = 'v ok';
+    dot.className = 'mini-dot';
+  }).catch(function(){
+    document.getElementById('ovClientName').textContent = '电脑客户端';
+    var st = document.getElementById('ovClientState');
+    st.textContent = '未知';
+    st.className = 'v';
+    document.getElementById('ovClientDot').className = 'mini-dot off';
+  });
+}
+// 本应用进程的 CPU / 内存用量（概览「采集状态」卡）
 function loadUsage(){
   fetch(api('/api/usage')).then(function(r){ return r.json(); }).then(function(u){
-    var cpu = (typeof u.cpu_percent === 'number') ? (u.cpu_percent.toFixed(1) + '%') : '—';
-    var mem = u.mem_bytes ? fmtBytes(u.mem_bytes) : '—';
-    document.getElementById('usage').innerHTML = 'CPU ' + cpu + ' <span class="dot">·</span> 内存 ' + mem;
-    setBadge(true);
-  }).catch(function(){ setBadge(false); });
+    document.getElementById('ovCpu').textContent = (typeof u.cpu_percent === 'number') ? (u.cpu_percent.toFixed(1) + '%') : '—';
+    document.getElementById('ovMem').textContent = u.mem_bytes ? fmtBytes(u.mem_bytes) : '—';
+  }).catch(function(){
+    document.getElementById('ovCpu').textContent = '—';
+    document.getElementById('ovMem').textContent = '—';
+  });
 }
 document.getElementById('copyBtn').onclick = function(){
   ensureTokenPlain().then(function(tok){
     if (navigator.clipboard) {
       return navigator.clipboard.writeText(tok).then(function(){ toast('已复制'); }, function(){ toast('复制失败，请手动选择'); });
     }
-    var r = document.createRange(); r.selectNodeContents(document.getElementById('token'));
+    var r = document.createRange(); r.selectNodeContents(document.getElementById('tokenText'));
     var sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
     try { document.execCommand('copy'); toast('已复制'); } catch(e){ toast('请手动复制'); }
   }).catch(function(){ toast('需要管理员权限'); });
+};
+document.getElementById('refreshBtn').onclick = function(){
+  loadState();
+  loadUsage();
+  if (curSec === 'clients') loadClients();
+  toast('已刷新');
+};
+document.getElementById('copyHost').onclick = function(){
+  var h = document.getElementById('stHost').textContent;
+  if (!h || h === '—') return;
+  if (navigator.clipboard) {
+    navigator.clipboard.writeText(h).then(function(){ toast('已复制主机名'); }, function(){ toast('复制失败'); });
+  } else {
+    toast('请手动选择主机名');
+  }
 };
 document.getElementById('saveIface').onclick = function(){
   var name = document.getElementById('ifaceSel').value;
@@ -295,14 +774,161 @@ document.getElementById('resetBtn').onclick = function(){
     .then(function(s){ setTokenPlain(s.token); toast('已重置，请更新客户端'); })
     .catch(function(){ toast('重置失败（需要管理员权限）'); });
 };
-document.getElementById('logBtn').onclick = function(){
+function loadLogs(){
+  var st = document.getElementById('logStatus');
+  st.className = 'log-state';
+  st.textContent = '加载中…';
   fetch(api('/api/logs?lines=300')).then(function(r){ return r.text(); }).then(function(t){
-    document.getElementById('logs').textContent = t;
-  }).catch(function(){ toast('读取日志失败'); });
+    var has = !!t.replace(/\s/g, '');
+    var pre = document.getElementById('logText');
+    pre.textContent = t;
+    pre.style.display = has ? 'block' : 'none';
+    document.getElementById('logEmpty').style.display = has ? 'none' : 'flex';
+    st.className = 'log-state' + (has ? ' ok' : '');
+    st.textContent = has ? '已加载' : '暂无日志';
+  }).catch(function(){
+    st.className = 'log-state bad';
+    st.textContent = '加载失败';
+    toast('读取日志失败');
+  });
+}
+document.getElementById('logBtn').onclick = loadLogs;
+document.getElementById('logEmptyBtn').onclick = loadLogs;
+// 关于：复制 QQ 群号（非安全上下文回退到 execCommand）
+document.getElementById('qqCopyBtn').onclick = function(){
+  var qq = '2153084440';
+  function ok(){ toast('已复制群号 ' + qq); }
+  function fallback(){
+    var ta = document.createElement('textarea');
+    ta.value = qq;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      if (document.execCommand('copy')) ok();
+      else toast('复制失败，请手动选择群号');
+    } finally { document.body.removeChild(ta); }
+  }
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(qq).then(ok, fallback);
+  } else {
+    fallback();
+  }
 };
+// 左侧菜单：分区切换（页面本身不纵向滚动，只有内容区内部滚动）
+var secEls = [].slice.call(document.querySelectorAll('section.sec'));
+var menuLinks = [].slice.call(document.querySelectorAll('#menu a'));
+var curSec = '';
+function showSec(id){
+  var found = false;
+  secEls.forEach(function(s){
+    if (s.id === id) found = true;
+  });
+  if (!found) id = 'overview';
+  curSec = id;
+  secEls.forEach(function(s){ s.classList.toggle('active', s.id === id); });
+  menuLinks.forEach(function(a){ a.classList.toggle('active', a.getAttribute('href') === '#' + id); });
+  var main = document.querySelector('.main');
+  if (main) main.scrollTop = 0;
+  if (location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
+  if (id === 'clients') loadClients();
+}
+menuLinks.forEach(function(a){
+  a.addEventListener('click', function(e){
+    e.preventDefault();
+    showSec(a.getAttribute('href').slice(1));
+  });
+});
+window.addEventListener('hashchange', function(){ showSec(location.hash.slice(1)); });
+
+// 连接管理：在线电脑端列表与断开/禁用操作
+function esc(s){
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+  });
+}
+function fmtAgo(sec){
+  sec = sec | 0;
+  if (sec < 60) return sec + ' 秒';
+  if (sec < 3600) return Math.floor(sec / 60) + ' 分钟';
+  if (sec < 86400) return Math.floor(sec / 3600) + ' 小时';
+  return Math.floor(sec / 86400) + ' 天';
+}
+function loadClients(){
+  fetch(api('/api/clients')).then(function(r){ if (!r.ok) throw 0; return r.json(); }).then(function(o){
+    var active = o.active || [];
+    var body = document.getElementById('clientBody');
+    var longest = 0;
+    active.forEach(function(c){ if ((c.connected_sec | 0) > longest) longest = c.connected_sec | 0; });
+    document.getElementById('clCount').textContent = active.length;
+    document.getElementById('clLongest').textContent = active.length ? fmtAgo(longest) : '—';
+    document.getElementById('clDetail').textContent = active.length ? (active[0].detail || '—') : '—';
+    var devIcon = '<span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg></span>';
+    if (!active.length) {
+      body.innerHTML = '<tr><td colspan="6" class="empty">当前没有电脑端连接。在 Windows 客户端填入配对令牌后，这里会显示在线设备。</td></tr>';
+    } else {
+      body.innerHTML = active.map(function(c){
+        var dev = c.device ? esc(c.device) : '未知设备';
+        var sub = c.device ? '电脑客户端' : '旧版客户端（未上报设备名）';
+        return '<tr>'
+          + '<td data-label="设备" class="value"><div class="dev-cell">' + devIcon
+          + '<div><span class="dev">' + dev + '</span><span class="sub">' + sub + '</span></div></div></td>'
+          + '<td data-label="IP" class="mono value">' + esc(c.ip) + '</td>'
+          + '<td data-label="版本" class="mono value">' + (c.version ? esc(c.version) : '—') + '</td>'
+          + '<td data-label="已连接" class="value"><span class="pill-ok">' + fmtAgo(c.connected_sec) + '</span></td>'
+          + '<td data-label="订阅" class="value">' + esc(c.detail || '—') + '</td>'
+          + '<td class="actcell"><div class="act">'
+          + '<button class="tiny line" data-act="kick" data-id="' + esc(c.id) + '">断开</button>'
+          + '<button class="tiny danger" data-act="block" data-ip="' + esc(c.ip) + '">禁用</button>'
+          + '</div></td></tr>';
+      }).join('');
+    }
+    var blocked = o.blocked || [];
+    var wrap = document.getElementById('blockedWrap');
+    var list = document.getElementById('blockedList');
+    wrap.style.display = blocked.length ? 'block' : 'none';
+    list.innerHTML = blocked.map(function(ip){
+      return '<div class="rowline"><span class="chip-ip">' + esc(ip) + '</span>'
+        + '<span>已禁用，无法连接本 NAS</span>'
+        + '<button class="tiny ghost" style="margin-left:auto" data-act="unblock" data-ip="' + esc(ip) + '">解除禁用</button></div>';
+    }).join('');
+  }).catch(function(){
+    document.getElementById('clientBody').innerHTML = '<tr><td colspan="6" class="empty">加载失败（需要管理员权限）</td></tr>';
+  });
+}
+function clientPost(path, body){
+  return fetch(api(path), {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})
+    .then(function(r){ if (!r.ok) throw 0; return r.json(); });
+}
+document.getElementById('clientRefresh').onclick = function(){ loadClients(); };
+document.addEventListener('click', function(e){
+  var b = e.target.closest ? e.target.closest('#clients button[data-act]') : null;
+  if (!b) return;
+  var act = b.getAttribute('data-act');
+  var ip = b.getAttribute('data-ip');
+  if (act === 'kick') {
+    clientPost('/api/clients/kick', {id: b.getAttribute('data-id')})
+      .then(function(o){ toast(o.kicked ? '已断开，客户端会自动重连' : '该连接已离线'); loadClients(); loadState(); })
+      .catch(function(){ toast('操作失败（需要管理员权限）'); });
+  } else if (act === 'block') {
+    if (!confirm('禁用后该电脑将无法连接本 NAS，确定禁用 ' + ip + '？')) return;
+    clientPost('/api/clients/block', {ip: ip, blocked: true})
+      .then(function(o){ toast('已禁用 ' + o.ip); loadClients(); loadState(); })
+      .catch(function(){ toast('操作失败（需要管理员权限）'); });
+  } else if (act === 'unblock') {
+    clientPost('/api/clients/block', {ip: ip, blocked: false})
+      .then(function(o){ toast('已解除禁用 ' + o.ip); loadClients(); })
+      .catch(function(){ toast('操作失败（需要管理员权限）'); });
+  }
+});
+
+showSec(location.hash.slice(1) || 'overview');
 loadState();
 loadUsage();
+setInterval(function(){ loadState(true); }, 5000);
 setInterval(loadUsage, 5000);
+setInterval(function(){ if (curSec === 'clients') loadClients(); }, 5000);
 </script>
 </body>
 </html>

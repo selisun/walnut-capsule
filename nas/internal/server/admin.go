@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +20,7 @@ import (
 type AdminDeps struct {
 	Col      *metrics.Collector
 	Tok      *TokenStore
+	Clients  *ClientRegistry // 与 WS 服务共用：在线电脑端展示、断开与禁用
 	Version  string
 	Hostname string
 	LogPath  string
@@ -50,6 +52,10 @@ func NewAdmin(prefix string, d AdminDeps) http.Handler {
 	mux.HandleFunc("/api/netspeed", requireAdmin(a.handleNetSpeed))
 	mux.HandleFunc("/api/token", requireAdmin(a.handleTokenPlain))
 	mux.HandleFunc("/api/token/reset", requireAdmin(a.handleTokenReset))
+	// 客户端管理：查看在线电脑端、断开单条连接、按 IP 禁用/解禁。
+	mux.HandleFunc("/api/clients", requireAdmin(a.handleClients))
+	mux.HandleFunc("/api/clients/kick", requireAdmin(a.handleClientKick))
+	mux.HandleFunc("/api/clients/block", requireAdmin(a.handleClientBlock))
 	mux.HandleFunc("/api/logs", requireAdmin(a.handleLogs))
 	mux.HandleFunc("/api/icon", a.handleIcon)
 	mux.HandleFunc("/api/download", a.handleDownload)
@@ -144,21 +150,24 @@ func iconVersion(v string) string {
 
 func (a *admin) handleState(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]any{
-		"hostname":         a.Hostname,
-		"version":          a.Version,
-		"uptime_sec":       int64(time.Since(a.Start).Seconds()),
-		"token_masked":     MaskToken(a.Tok.Get()),    // 完整令牌只经管理员接口 /api/token 下发
-		"iface":            a.Col.NetIface(),          // 手动指定（空=自动）
-		"iface_effective":  a.Col.NetIfaceEffective(), // 实际生效
-		"ifaces":           a.Col.NetIfaces(),
-		"net_speeds":       a.Col.NetSpeeds(),         // 手动填写的协商速率（网卡名 → Mbps）
-		"speed_effective":  a.Col.NetSpeedEffective(), // 生效网卡的协商速率（0=未知）
-		"gpu_status":       a.Col.GPUStatus(),         // 显卡采集状态（正常/驱动未加载/设备未就绪…）
-		"service_port":     a.ServicePort,
-		"client_version":   a.ClientVersion,
-		"client_size":      a.ClientSize,
-		"client_sha256":    a.ClientSHA256,
-		"client_available": a.ClientSize > 0,
+		"hostname":          a.Hostname,
+		"version":           a.Version,
+		"uptime_sec":        int64(time.Since(a.Start).Seconds()),
+		"token_masked":      MaskToken(a.Tok.Get()),    // 完整令牌只经管理员接口 /api/token 下发
+		"iface":             a.Col.NetIface(),          // 手动指定（空=自动）
+		"iface_effective":   a.Col.NetIfaceEffective(), // 实际生效
+		"ifaces":            a.Col.NetIfaces(),
+		"net_speeds":        a.Col.NetSpeeds(),         // 手动填写的协商速率（网卡名 → Mbps）
+		"speed_effective":   a.Col.NetSpeedEffective(), // 生效网卡的协商速率（0=未知）
+		"gpu_status":        a.Col.GPUStatus(),         // 显卡采集状态（正常/驱动未加载/设备未就绪…）
+		"collector_running": a.Col.Running(),           // 采集循环是否已启动
+		"last_sample_sec":   a.Col.LastSampleAgo(),     // 距最近一次采样的秒数（-1=尚未采样）
+		"service_port":      a.ServicePort,
+		"client_version":    a.ClientVersion,
+		"client_size":       a.ClientSize,
+		"client_sha256":     a.ClientSHA256,
+		"client_available":  a.ClientSize > 0,
+		"clients_online":    a.clientsOnline(),
 	})
 }
 
@@ -274,6 +283,96 @@ func (a *admin) handleTokenReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "token": tok})
+}
+
+func (a *admin) clientsOnline() int {
+	if a.Clients == nil {
+		return 0
+	}
+	return a.Clients.Count()
+}
+
+// handleClients 返回在线电脑端与禁用名单（只读；断开/禁用走下面的 POST 接口）。
+func (a *admin) handleClients(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if a.Clients == nil {
+		http.Error(w, "clients unavailable", http.StatusInternalServerError)
+		return
+	}
+	active, blocked := a.Clients.Snapshot()
+	writeJSON(w, map[string]any{"active": active, "blocked": blocked})
+}
+
+type clientKickReq struct {
+	ID string `json:"id"`
+}
+
+// handleClientKick 断开一条在线连接；客户端会按退避自动重连，适合临时踢下线。
+func (a *admin) handleClientKick(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if a.Clients == nil {
+		http.Error(w, "clients unavailable", http.StatusInternalServerError)
+		return
+	}
+	var req clientKickReq
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		http.Error(w, "id required", http.StatusBadRequest)
+		return
+	}
+	kicked := a.Clients.Kick(id)
+	writeJSON(w, map[string]any{"ok": true, "kicked": kicked})
+}
+
+type clientBlockReq struct {
+	IP      string `json:"ip"`
+	Blocked bool   `json:"blocked"`
+}
+
+// handleClientBlock 按 IP 禁用/解禁电脑端。禁用名单落盘，重启后仍然生效；
+// 禁用时立即断开该 IP 的所有在线连接，客户端重连会收到 403 并停止重试。
+func (a *admin) handleClientBlock(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if a.Clients == nil {
+		http.Error(w, "clients unavailable", http.StatusInternalServerError)
+		return
+	}
+	var req clientBlockReq
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	p := net.ParseIP(strings.TrimSpace(req.IP))
+	if p == nil {
+		http.Error(w, "invalid ip", http.StatusBadRequest)
+		return
+	}
+	ip := p.String()
+	if err := a.Clients.SetBlocked(ip, req.Blocked); err != nil {
+		log.Printf("保存禁用名单失败：%v", err)
+		http.Error(w, "save failed", http.StatusInternalServerError)
+		return
+	}
+	kicked := 0
+	if req.Blocked {
+		kicked = a.Clients.KickIP(ip)
+	}
+	writeJSON(w, map[string]any{"ok": true, "ip": ip, "blocked": req.Blocked, "kicked": kicked})
 }
 
 // maxLogTailBytes 单次最多读日志末尾 256KB：日志会长期累积，
