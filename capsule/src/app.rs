@@ -5236,9 +5236,11 @@ fn spawn_account_check(hwnd: HWND, addr: String, token: String, cookie: String) 
     let hwnd_isize = hwnd.0 as isize;
     std::thread::spawn(move || {
         let cookie_hash = cookie_fingerprint(&cookie);
-        // 网络刚切换（如热点 / 局域网切换）时 DNS 可能尚未就绪，短暂重试几次再判定
+        // 网络刚切换（如热点 / 局域网切换）或刚开机时 DNS/网关可能尚未就绪，
+        // 短暂重试几次再判定；鉴权拒绝也先重试，避免把仍有效的授权误清掉。
         let mut code = 0usize;
-        for attempt in 0..6u32 {
+        let mut saw_rejected = false;
+        for attempt in 0..4u32 {
             match crate::gateway::verify_gateway_cookie(&addr, &token, &cookie) {
                 Ok(true) => {
                     crate::app::dbg_log("account check: gateway session verified by /health");
@@ -5246,18 +5248,24 @@ fn spawn_account_check(hwnd: HWND, addr: String, token: String, cookie: String) 
                     break;
                 }
                 Ok(false) => {
-                    crate::app::dbg_log("account check: gateway session rejected by /health");
-                    code = 2usize;
-                    break;
+                    saw_rejected = true;
+                    if attempt + 1 < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                    } else {
+                        crate::app::dbg_log("account check: gateway session rejected by /health");
+                    }
                 }
                 Err(e) => {
-                    if attempt + 1 < 6 {
-                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    if attempt + 1 < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
                     } else {
                         crate::app::dbg_log(&format!("account check: unable to verify ({e})"));
                     }
                 }
             }
+        }
+        if code == 0 && saw_rejected {
+            code = 2usize;
         }
         if let Ok(mut g) = ACCOUNT_CHECK_RESULT.lock() {
             *g = Some((addr, cookie_hash, code));

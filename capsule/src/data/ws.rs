@@ -433,11 +433,47 @@ fn session(
                 return mark_external_disabled(cx, cookie, fnos);
             }
             Err(ConnectFailure::Auth) => {
-                if !cookie.trim().is_empty() || !fnos.trim().is_empty() {
-                    // 网关会话过期/被撤销：清除安全存储的会话，等待用户重新登录
-                    clear_gateway_cred(cx, target, fnos, cookie);
+                // 刚开机 / 网络切换时网关可能短暂返回鉴权失败：先重试几次再判定会话失效，
+                // 避免把仍有效的授权误清掉导致开机自动连接失败。
+                let mut recovered = None;
+                for attempt in 0..3u32 {
+                    crate::app::dbg_log(&format!(
+                        "ws gateway auth rejected; retry {}/3",
+                        attempt + 1
+                    ));
+                    std::thread::sleep(Duration::from_millis(1500));
+                    match connect(target, token, cookie, fnos) {
+                        Ok(c) => {
+                            recovered = Some(c);
+                            break;
+                        }
+                        Err(ConnectFailure::Auth) => {}
+                        Err(ConnectFailure::ExternalDisabled) => {
+                            return mark_external_disabled(cx, cookie, fnos);
+                        }
+                        Err(ConnectFailure::AuthLan) => {
+                            return wait_auth_change(
+                                cx,
+                                target,
+                                token,
+                                cookie,
+                                fnos,
+                                force_reconnect,
+                            );
+                        }
+                        Err(ConnectFailure::Retry) => return SessionEnd::Reconnect,
+                    }
                 }
-                return wait_auth_change(cx, target, token, cookie, fnos, force_reconnect);
+                match recovered {
+                    Some(c) => c,
+                    None => {
+                        if !cookie.trim().is_empty() || !fnos.trim().is_empty() {
+                            // 网关会话过期/被撤销：清除安全存储的会话，等待用户重新登录
+                            clear_gateway_cred(cx, target, fnos, cookie);
+                        }
+                        return wait_auth_change(cx, target, token, cookie, fnos, force_reconnect);
+                    }
+                }
             }
         }
     } else {

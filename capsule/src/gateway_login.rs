@@ -6,7 +6,7 @@
 //! 在内存中逐个向真实统一网关发起 `/health` 请求验证，只有验证通过的会话凭据
 //! 才交给 `secure_store` 做 DPAPI 加密保存。全程不打印 Cookie / 令牌明文。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -435,9 +435,12 @@ fn wait_and_capture(
     let host = parse_url(target).map(|u| u.host).unwrap_or_default();
     let deadline = Instant::now() + Duration::from_secs(300);
     let mut tried: HashMap<String, String> = HashMap::new();
+    let mut tried_jars: HashSet<String> = HashSet::new();
     let mut cdp_failures = 0u32;
     let mut denied = VerifyDeniedGuard::new(VERIFY_DENIED_GRACE);
     let mut fallback_verifying_shown = false;
+    let mut keep_login_checked = false;
+    let mut keep_login_at: Option<Instant> = None;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return (
@@ -470,22 +473,40 @@ fn wait_and_capture(
             }
         };
         let candidates = parse_cookie_candidates(&cookies, &host);
-        let mut verified: Option<CookieCandidate> = None;
+        let combined = cookie_jar_header(&candidates);
+        let names_label = cookie_names_label(&candidates);
+        let on_login_page = cdp_page_url(port)
+            .map(|u| is_login_page_url(&u))
+            .unwrap_or(true);
+        // 打开登录页后自动勾选「保持登录」：飞牛会据此下发长期会话；
+        // 未勾选时只给约 1 小时有效的短期会话，关机重开后就会授权失效。
+        if on_login_page && !keep_login_checked {
+            let due = keep_login_at
+                .map(|t| t.elapsed() >= Duration::from_secs(1))
+                .unwrap_or(true);
+            if due {
+                keep_login_at = Some(Instant::now());
+                match cdp_ensure_keep_login(port) {
+                    Ok(true) => {
+                        keep_login_checked = true;
+                        crate::app::dbg_log("fnos login keep-login checkbox enabled");
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        crate::app::dbg_log(&format!("fnos login keep-login check failed: {e}"));
+                    }
+                }
+            }
+        }
+        let mut verified: Option<(String, String)> = None;
         let mut rejected = false;
         let mut errored = false;
-        for cand in &candidates {
-            if tried
-                .get(&cand.name)
-                .map(|v| v == &cand.value)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let header = format!("{}={}", cand.name, cand.value);
-            match crate::gateway::verify_gateway_cookie_detail(target, token, &header) {
+        // 优先整组验证并保存（包含 ost 短期会话 + osrt/fnos-long-token 长期凭据）。
+        // 只保存单个 ost 会导致会话在一小时后失效，开机自动连接随之失败。
+        if !candidates.is_empty() && !tried_jars.contains(&combined) {
+            match crate::gateway::verify_gateway_cookie_detail(target, token, &combined) {
                 Ok(crate::gateway::GatewayVerify::Accepted) => {
-                    verified = Some(cand.clone());
-                    break;
+                    verified = Some((combined.clone(), names_label.clone()));
                 }
                 Ok(crate::gateway::GatewayVerify::ExternalDisabled) => {
                     // 网关与令牌均已通过，是 NAS 端关闭了「允许外网连接」：立即明确提示，不空等
@@ -500,34 +521,78 @@ fn wait_and_capture(
                     return (LoginOutcome::Failed(msg), false);
                 }
                 Ok(crate::gateway::GatewayVerify::Rejected) => {
-                    tried.insert(cand.name.clone(), cand.value.clone());
+                    tried_jars.insert(combined.clone());
                     rejected = true;
-                    // 仅记录名称与长度，绝不记录 Cookie 值
                     crate::app::dbg_log(&format!(
-                        "fnos login verify rejected cookie_name={} cookie_len={}",
-                        cand.name,
-                        cand.value.len()
+                        "fnos login verify rejected cookie_jar names={}",
+                        names_label
                     ));
                 }
                 Err(e) => {
-                    // 网络抖动等错误不写入 tried，下一轮继续重试这个 Cookie
                     errored = true;
-                    // 仅记录名称与长度，绝不记录 Cookie 值
                     crate::app::dbg_log(&format!(
-                        "fnos login verify error cookie_name={} cookie_len={} err={}",
-                        cand.name,
-                        cand.value.len(),
-                        e
+                        "fnos login verify error cookie_jar names={} err={}",
+                        names_label, e
                     ));
+                }
+            }
+        }
+        if verified.is_none() {
+            for cand in &candidates {
+                if tried
+                    .get(&cand.name)
+                    .map(|v| v == &cand.value)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let header = format!("{}={}", cand.name, cand.value);
+                match crate::gateway::verify_gateway_cookie_detail(target, token, &header) {
+                    Ok(crate::gateway::GatewayVerify::Accepted) => {
+                        verified = Some((header, cand.name.clone()));
+                        break;
+                    }
+                    Ok(crate::gateway::GatewayVerify::ExternalDisabled) => {
+                        // 网关与令牌均已通过，是 NAS 端关闭了「允许外网连接」：立即明确提示，不空等
+                        let msg = "NAS 已关闭外网连接，请在 NAS 管理页开启「允许外网连接」后重试"
+                            .to_string();
+                        crate::app::dbg_log(
+                            "fnos login rejected: external connection disabled on NAS",
+                        );
+                        if let Some(it) = &interceptor {
+                            it.set_page(&StatusPage::Failure(msg.clone()));
+                        }
+                        let _ = render_status_page(port, &StatusPage::Failure(msg.clone()));
+                        std::thread::sleep(Duration::from_millis(1500));
+                        return (LoginOutcome::Failed(msg), false);
+                    }
+                    Ok(crate::gateway::GatewayVerify::Rejected) => {
+                        tried.insert(cand.name.clone(), cand.value.clone());
+                        rejected = true;
+                        // 仅记录名称与长度，绝不记录 Cookie 值
+                        crate::app::dbg_log(&format!(
+                            "fnos login verify rejected cookie_name={} cookie_len={}",
+                            cand.name,
+                            cand.value.len()
+                        ));
+                    }
+                    Err(e) => {
+                        // 网络抖动等错误不写入 tried，下一轮继续重试这个 Cookie
+                        errored = true;
+                        // 仅记录名称与长度，绝不记录 Cookie 值
+                        crate::app::dbg_log(&format!(
+                            "fnos login verify error cookie_name={} cookie_len={} err={}",
+                            cand.name,
+                            cand.value.len(),
+                            e
+                        ));
+                    }
                 }
             }
         }
         // 登录已完成（拿到会话 Cookie 且页面已离开登录页）但 /health 始终拒绝：
         // 多为配对令牌不对（仍属另一台 NAS）。登录页本身就会写入 language 等 Cookie，
         // 仍停留在登录页时不能据此判失败，避免用户还没来得及登录就被报错。
-        let on_login_page = cdp_page_url(port)
-            .map(|u| is_login_page_url(&u))
-            .unwrap_or(true);
         // 拦截器未启动时兜底：重定向页面一旦落到非登录地址，立即替换成「正在验证授权…」
         if interceptor.is_none()
             && verified.is_none()
@@ -540,8 +605,7 @@ fn wait_and_capture(
                 crate::app::dbg_log("fnos login verifying page shown (fallback)");
             }
         }
-        if let Some(cand) = verified {
-            let cookie = format!("{}={}", cand.name, cand.value);
+        if let Some((cookie, cookie_label)) = verified {
             let session = crate::secure_store::GatewaySession {
                 target: crate::secure_store::normalize_target(target),
                 cookie,
@@ -556,7 +620,7 @@ fn wait_and_capture(
                     let shown = render_status_page(port, &StatusPage::Success);
                     let outcome = LoginOutcome::Success {
                         target: crate::secure_store::normalize_target(target),
-                        cookie_name: cand.name.clone(),
+                        cookie_name: cookie_label,
                     };
                     publish_result(hwnd_isize, msg, &outcome);
                     crate::app::dbg_log(&format!(
@@ -576,13 +640,7 @@ fn wait_and_capture(
                 }
             };
         }
-        let sig = (!candidates.is_empty() && !on_login_page).then(|| {
-            candidates
-                .iter()
-                .map(|c| format!("{}={}", c.name, c.value))
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
+        let sig = (!candidates.is_empty() && !on_login_page).then(|| combined.clone());
         if denied.expired(sig.as_deref(), rejected, errored, Instant::now()) {
             crate::app::dbg_log(&format!(
                 "fnos login verify denied: cookies={} token_len={}",
@@ -1071,6 +1129,52 @@ fn is_login_page_url(url: &str) -> bool {
     url.to_ascii_lowercase().contains("/login")
 }
 
+/// 在飞牛登录页自动勾选「保持登录」（只勾选，不取消用户已勾选的）。
+/// 勾选后飞牛会下发长期会话凭据，避免关机重开后短期会话过期导致自动连接失败。
+fn cdp_ensure_keep_login(port: u16) -> Result<bool, String> {
+    let ws_url = cdp_page_ws(port)?;
+    let expression = r##"
+(function () {
+  var keys = ['保持登录', '保持登入', '记住', '自动登录', 'keep me logged in', 'keep logged in', 'remember me', 'stay signed in'];
+  var boxes = Array.prototype.slice.call(document.querySelectorAll('input[type="checkbox"]'));
+  for (var i = 0; i < boxes.length; i++) {
+    var b = boxes[i];
+    if (b.disabled) continue;
+    var text = '';
+    var p = b;
+    for (var j = 0; j < 4 && p; j++, p = p.parentElement) {
+      var t = (p.innerText || p.textContent || '').trim();
+      if (t) { text = t.toLowerCase(); break; }
+    }
+    var matched = keys.some(function (k) { return text.indexOf(k.toLowerCase()) >= 0; });
+    if (!matched) continue;
+    if (b.checked) return 'checked';
+    b.click();
+    return 'clicked';
+  }
+  return '';
+})()
+"##;
+    let params = serde_json::json!({
+        "expression": expression,
+        "returnByValue": true,
+        "awaitPromise": false
+    });
+    let res = cdp_command_timeout(
+        &ws_url,
+        "Runtime.evaluate",
+        Some(params),
+        Duration::from_millis(1200),
+    )?;
+    let value = res
+        .get("result")
+        .and_then(|v| v.get("result"))
+        .and_then(|v| v.get("value"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    Ok(!value.is_empty())
+}
+
 fn cdp_get_cookies(port: u16) -> Result<Vec<Value>, String> {
     let ws_url = cdp_page_ws(port)?;
     let res = cdp_command_timeout(
@@ -1153,6 +1257,22 @@ fn cookie_applies(cookie_domain: &str, host: &str) -> bool {
     h == d || h.ends_with(&format!(".{d}"))
 }
 
+fn cookie_jar_header(candidates: &[CookieCandidate]) -> String {
+    candidates
+        .iter()
+        .map(|c| format!("{}={}", c.name, c.value))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn cookie_names_label(candidates: &[CookieCandidate]) -> String {
+    candidates
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 fn parse_cookie_candidates(cookies: &[Value], host: &str) -> Vec<CookieCandidate> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1195,6 +1315,41 @@ fn parse_cookie_candidates(cookies: &[Value], host: &str) -> Vec<CookieCandidate
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookie_jar_keeps_short_and_long_session_together() {
+        let candidates = vec![
+            CookieCandidate {
+                name: "language".into(),
+                value: "zh-CN".into(),
+            },
+            CookieCandidate {
+                name: "ost".into(),
+                value: "short-session".into(),
+            },
+            CookieCandidate {
+                name: "osrt".into(),
+                value: "long-session".into(),
+            },
+        ];
+        assert_eq!(
+            cookie_jar_header(&candidates),
+            "language=zh-CN; ost=short-session; osrt=long-session"
+        );
+        assert_eq!(cookie_names_label(&candidates), "language+ost+osrt");
+    }
+
+    #[test]
+    fn parse_cookie_candidates_keeps_long_session_cookie() {
+        let cookies = vec![
+            serde_json::json!({"name":"ost","value":"short","domain":".demo.5ddd.com","expires":-1.0}),
+            serde_json::json!({"name":"osrt","value":"long","domain":".demo.5ddd.com","expires":1900000000.0}),
+        ];
+        let out = parse_cookie_candidates(&cookies, "demo.5ddd.com");
+        let names: Vec<&str> = out.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["ost", "osrt"]);
+        assert_eq!(cookie_jar_header(&out), "ost=short; osrt=long");
+    }
 
     #[test]
     fn builds_login_url_with_official_login_path() {
