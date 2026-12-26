@@ -19,6 +19,79 @@ SCREEN_PID_FILE="${TRIM_PKGVAR}/hetao-screen-nas.pid"
 SCREEN_LOG_FILE="${TRIM_PKGVAR}/hetao-screen-nas.log"
 SCREEN_CFG="${TRIM_APPDEST}/screen/config.toml"
 
+DEFAULT_PORT=18765
+PORT_FILE="${TRIM_PKGVAR}/port"
+
+valid_port() {
+    case "$1" in
+    '' | *[!0-9]*) return 1 ;;
+    esac
+    [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
+}
+
+# 端口是否已被监听：解析 /proc/net/tcp(6) 中状态为 0A（LISTEN）的本地端口。
+port_in_use() {
+    local port="$1" hex f
+    case "$port" in '' | *[!0-9]*) return 1 ;; esac
+    hex="$(printf '%04X' "$port")"
+    for f in /proc/net/tcp /proc/net/tcp6; do
+        [ -r "$f" ] || continue
+        awk -v want="$hex" 'NR > 1 { n = split($2, a, ":"); if (toupper(a[n]) == want && $4 == "0A") { found = 1; exit } } END { exit !found }' "$f" && return 0
+    done
+    return 1
+}
+
+# 从 $1 起向后找第一个空闲端口（最多尝试 100 个）。
+pick_free_port() {
+    local p="$1" i=0
+    while [ "$i" -lt 100 ]; do
+        if valid_port "$p" && ! port_in_use "$p"; then
+            printf '%s' "$p"
+            return 0
+        fi
+        p=$((p + 1))
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# 归一化端口值：接受 "18765" 或 "host:18765"，非 1024-65535 返回失败。
+normalize_port() {
+    local v="$1"
+    case "$v" in
+    *:*) v="${v##*:}" ;;
+    esac
+    valid_port "$v" || return 1
+    printf '%s' "$v"
+}
+
+# 与 hetao-nas 内 resolveListenAddr 保持一致的端口优先级：
+# CAPSULE_PORT > TRIM_SERVICE_PORT（非默认值）> ${TRIM_PKGVAR}/port > TRIM_SERVICE_PORT > 默认 18765。
+resolve_port() {
+    local p=""
+    if p="$(normalize_port "${CAPSULE_PORT:-}")"; then
+        printf '%s' "$p"
+        return
+    fi
+    local env_port=""
+    env_port="$(normalize_port "${TRIM_SERVICE_PORT:-}")" || env_port=""
+    if [ -n "$env_port" ] && [ "$env_port" != "$DEFAULT_PORT" ]; then
+        printf '%s' "$env_port"
+        return
+    fi
+    if [ -f "${PORT_FILE}" ]; then
+        if p="$(normalize_port "$(tr -d '[:space:]' < "${PORT_FILE}")")"; then
+            printf '%s' "$p"
+            return
+        fi
+    fi
+    if [ -n "$env_port" ]; then
+        printf '%s' "$env_port"
+        return
+    fi
+    printf '%s' "$DEFAULT_PORT"
+}
+
 read_pid() {
     if [ -f "${PID_FILE}" ]; then
         tr -d '[:space:]' < "${PID_FILE}"
@@ -82,6 +155,20 @@ start)
     # 日志轮转：仅在新进程启动前做，超过 4MB 就留一份 .1 覆盖旧档。
     # 不在“已运行”分支轮转，避免 mv 正在写的 inode 导致日志写到 .1 且空间不释放。
     rotate_log "${LOG_FILE}"
+    # 启动前检测端口占用：被其他进程占用（如 nas-ai-downloader 占着旧默认 8765）时
+    # 自动改用下一个空闲端口并写回 port 文件，避免服务启动失败、网关入口 404。
+    PORT="$(resolve_port)"
+    if port_in_use "$PORT"; then
+        ALT="$(pick_free_port $((PORT + 1)) || true)"
+        if [ -n "$ALT" ]; then
+            echo "$(date '+%F %T') 端口 ${PORT} 已被占用，自动改用 ${ALT}" >> "${LOG_FILE}"
+            PORT="$ALT"
+        else
+            echo "$(date '+%F %T') 端口 ${PORT} 已被占用，未找到可用端口" >> "${LOG_FILE}"
+        fi
+    fi
+    printf '%s' "$PORT" > "${PORT_FILE}" 2>/dev/null || true
+    export CAPSULE_PORT="$PORT"
     # 原生环境不设 HOST_*：程序默认读宿主机 /proc、/sys，hostname 取宿主机。
     # program 自行在 ${TRIM_APPDEST}/app.sock 上提供网关管理页。
     nohup "${BIN}" >> "${LOG_FILE}" 2>&1 &

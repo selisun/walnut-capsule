@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -23,18 +24,19 @@ import (
 const appName = "hetaocapsule"
 
 // defaultPort 是安装向导里的默认 listening 端口，也是老版本（无 port 文件）的回落值。
-const defaultPort = 8765
+// 18765：原 8765 在 fnOS 上会与 nas-ai-downloader 冲突，启动脚本也会在占用时自动改用空闲端口。
+const defaultPort = 18765
 
 // appVersion 仅作 TRIM_APPVER 缺失时的兜底显示，正常由 fpk 注入。
 // 需与 hetaocapsule/manifest 的 version 保持一致。
-const appVersion = "0.3.4"
+const appVersion = "0.3.33"
 
 // clientVersion 电脑端安装器版本，需与 capsule/installer/hetao-capsule.iss 的 AppVer 一致。
 // 版本策略：客户端与 fpk 各自独立计数——客户端每改一次递增；fpk 有改动也递增。
-const clientVersion = "0.3.27"
+const clientVersion = "0.3.59"
 
 func main() {
-	flagAddr := flag.String("addr", "", "监听地址（默认取安装时填写的端口，缺失回落 :8765）")
+	flagAddr := flag.String("addr", "", "监听地址（默认取安装时填写的端口，缺失回落 :18765）")
 	flag.Parse()
 
 	// fnOS 运行期注入的路径：TRIM_PKGVAR 持久化目录、TRIM_APPDEST 安装目录。
@@ -98,13 +100,15 @@ func main() {
 		}
 	}
 	srv := server.New(col, tok, screenDeps)
+	// 允许外网连接：默认关闭，持久化到状态目录，管理与数据服务共享同一开关。
+	access := server.NewAccessPolicy(stateDir)
+	srv.SetAccessPolicy(access)
 	// 禁用名单落在状态目录：管理员禁用某台电脑后，重启 NAS 应用仍然生效。
 	srv.Clients().SetStateDir(stateDir)
-
 	// 飞牛统一网关 unix socket：NAS 端管理页（令牌/网卡/客户端/日志）。网关已校验飞牛登录态。
 	// 放在独立监听上，局域网 TCP 端口绝不暴露该页面，令牌不会在局域网裸奔。
 	if appDest != "" {
-		if err := serveAdmin(appDest, stateDir, col, tok, listenPort, srv.Clients()); err != nil {
+		if err := serveAdmin(appDest, stateDir, col, tok, listenPort, srv.Clients(), access, srv.Handler()); err != nil {
 			log.Printf("admin socket 启动失败：%v", err)
 		}
 	}
@@ -115,13 +119,26 @@ func main() {
 		// 只约束 keep-alive 的空闲连接；WebSocket 握手后连接被接管，不受此限
 		IdleTimeout: 120 * time.Second,
 	}
-	log.Printf("hetao-nas listening on %s", listenAddr)
-	log.Fatal(httpSrv.ListenAndServe())
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Fatalf("listen %s: %v", listenAddr, err)
+	}
+	var serveLn net.Listener = ln
+	if cert, err := server.EnsureSelfSignedCert(stateDir); err != nil {
+		log.Printf("自签证书加载失败，仅提供明文直连：%v", err)
+	} else {
+		serveLn = server.SniffTLSListener(ln, &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		})
+	}
+	log.Printf("hetao-nas listening on %s (https/wss + legacy ws)", listenAddr)
+	log.Fatal(httpSrv.Serve(serveLn))
 }
 
 // resolveListenAddr 决定局域网监听地址与端口。
 // 优先级：-addr 显式指定 > CAPSULE_PORT > TRIM_SERVICE_PORT（非默认值时，平台改端口会注入）
-// > 安装时写入的 ${TRIM_PKGVAR}/port > TRIM_SERVICE_PORT > 默认 8765。
+// > 安装时写入的 ${TRIM_PKGVAR}/port > TRIM_SERVICE_PORT > 默认 18765。
 func resolveListenAddr(flagAddr, stateDir string) (string, int) {
 	log.Printf("环境 TRIM_SERVICE_PORT=%q", os.Getenv("TRIM_SERVICE_PORT"))
 	if v := strings.TrimSpace(flagAddr); v != "" {
@@ -187,7 +204,7 @@ func parseListenAddr(v string) (string, int, error) {
 
 // serveAdmin 在 ${TRIM_APPDEST}/app.sock 上提供管理页，
 // 网关把 /app/<appname>/* 转发到这里（保留前缀，由 handler 剥离）。
-func serveAdmin(appDest, stateDir string, col *metrics.Collector, tok *server.TokenStore, servicePort int, clients *server.ClientRegistry) error {
+func serveAdmin(appDest, stateDir string, col *metrics.Collector, tok *server.TokenStore, servicePort int, clients *server.ClientRegistry, access *server.AccessPolicy, dataHandler http.Handler) error {
 	sock := filepath.Join(appDest, "app.sock")
 	_ = os.Remove(sock) // 清理上次遗留
 	ln, err := net.Listen("unix", sock)
@@ -251,6 +268,7 @@ func serveAdmin(appDest, stateDir string, col *metrics.Collector, tok *server.To
 		Col:           col,
 		Tok:           tok,
 		Clients:       clients,
+		Access:        access,
 		Version:       getenvOr("TRIM_APPVER", appVersion),
 		Hostname:      col.Hostname(),
 		LogPath:       logPath,
@@ -263,10 +281,20 @@ func serveAdmin(appDest, stateDir string, col *metrics.Collector, tok *server.To
 		ClientSHA256:  setupSHA,
 		Start:         time.Now(),
 	})
+	// 同一网关前缀下同时挂数据接口（/ws、/metrics、/health、/screen/config）：
+	// 电脑端经 /app/<appname>/ws 连接时仍需配对令牌，网关本身再校验一次飞牛登录态。
+	prefix := "/app/" + appName
+	gatewayData := http.StripPrefix(prefix, dataHandler)
+	root := http.NewServeMux()
+	for _, p := range []string{"/ws", "/ws-ticket", "/metrics", "/health", "/screen/config"} {
+		root.Handle(prefix+p, gatewayData)
+	}
+	root.Handle("/", h)
+
 	go func() {
 		// 本机 unix socket 上的管理页：加超时，避免慢请求长期占住连接
 		s := &http.Server{
-			Handler:           h,
+			Handler:           root,
 			ReadHeaderTimeout: 5 * time.Second,
 			ReadTimeout:       15 * time.Second,
 			WriteTimeout:      120 * time.Second, // 安装包约 4MB，慢速局域网也要传完

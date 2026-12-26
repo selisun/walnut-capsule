@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,11 +22,12 @@ type AdminDeps struct {
 	Col      *metrics.Collector
 	Tok      *TokenStore
 	Clients  *ClientRegistry // 与 WS 服务共用：在线电脑端展示、断开与禁用
+	Access   *AccessPolicy   // 与数据服务共用：「允许外网连接」开关
 	Version  string
 	Hostname string
 	LogPath  string
 	StateDir string // 持久化网卡选择与手动协商速率（iface / netspeed 文件）
-	// ServicePort 是实际监听的局域网端口（安装时由用户填写，默认 8765）。
+	// ServicePort 是实际监听的局域网端口（安装时由用户填写，默认 18765）。
 	ServicePort int
 	IconPath    string // 管理页品牌图标（app/ui/images/icon_64.png）
 	// 电脑端安装器信息（随 fpk 一起下发，供管理页下载）
@@ -56,7 +58,12 @@ func NewAdmin(prefix string, d AdminDeps) http.Handler {
 	mux.HandleFunc("/api/clients", requireAdmin(a.handleClients))
 	mux.HandleFunc("/api/clients/kick", requireAdmin(a.handleClientKick))
 	mux.HandleFunc("/api/clients/block", requireAdmin(a.handleClientBlock))
+	// 「允许外网连接」开关：局域网直连不受影响，外网/网关入口按此开关放行或拒绝。
+	mux.HandleFunc("/api/external", requireAdmin(a.handleExternal))
 	mux.HandleFunc("/api/logs", requireAdmin(a.handleLogs))
+	// 确权页取回：返回网关转发过来的飞牛会话 Cookie，供浏览器确权页交给电脑端。
+	// 仅管理员可读，且只回传白名单 Cookie，不回显其它请求头或密钥。
+	mux.HandleFunc("/api/remote", requireAdmin(a.handleRemote))
 	mux.HandleFunc("/api/icon", a.handleIcon)
 	mux.HandleFunc("/api/download", a.handleDownload)
 	return stripPrefix(prefix, securityHeaders(mux))
@@ -69,6 +76,9 @@ func securityHeaders(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
+		// 飞牛桌面以同源 iframe 加载管理页，只允许同源嵌入，禁止第三方站点点击劫持。
+		h.Set("X-Frame-Options", "SAMEORIGIN")
+		h.Set("Content-Security-Policy", "frame-ancestors 'self'")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			h.Set("Cache-Control", "no-store")
 		}
@@ -77,23 +87,68 @@ func securityHeaders(next http.Handler) http.Handler {
 }
 
 // requireAdmin 校验网关转发的管理员身份；非管理员一律 403。
-// 只读展示类接口（/、/api/state、/api/usage、图标与安装包）不在此列，且都不含密钥。
+// 只有只读展示类接口（/、/api/state、/api/usage、图标与安装包）不在此列，且都不含密钥。
+//
+// 写接口额外要求自定义头 X-Capsule-Csrf: 1 与 JSON 内容类型：
+// 浏览器跨站表单无法设置自定义头，跨站 fetch 会被 CORS 预检拦住，避免 CSRF。
+// 同时校验管理员头不能重复出现（防止客户端伪造 + 网关注入叠加绕过）。
 func requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// 先校验 unix socket 对端 UID：防止本机任意进程绕过网关直连 socket。
+		// 先校验 unix socket 对端 UID：防止本机其它用户进程绕过网关直连 socket。
 		// 白名单见 ADMIN_SOCKET_ALLOW_UIDS；未配置时默认只允许 root 与网关 worker（nobody）。
 		if !peerAllowed(r.Context()) {
 			http.Error(w, "forbidden: peer not allowed", http.StatusForbidden)
 			return
 		}
-		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Trim-Isadmin")), "true") {
-			next(w, r)
+		adminVals := r.Header.Values("X-Trim-Isadmin")
+		if len(adminVals) != 1 || !strings.EqualFold(strings.TrimSpace(adminVals[0]), "true") {
+			log.Printf("admin required denied: path=%s isadmin_count=%d isadmin=%q uid=%q",
+				r.URL.Path, len(adminVals), r.Header.Get("X-Trim-Isadmin"), r.Header.Get("X-Trim-Userid"))
+			http.Error(w, "forbidden: admin required", http.StatusForbidden)
 			return
 		}
-		log.Printf("admin required denied: path=%s isadmin=%q uid=%q",
-			r.URL.Path, r.Header.Get("X-Trim-Isadmin"), r.Header.Get("X-Trim-Userid"))
-		http.Error(w, "forbidden: admin required", http.StatusForbidden)
+		if isStateChanging(r.Method) {
+			if strings.TrimSpace(r.Header.Get("X-Capsule-Csrf")) != "1" ||
+				!strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json") {
+				http.Error(w, "forbidden: csrf check failed", http.StatusForbidden)
+				return
+			}
+			if !sameOriginRequest(r) {
+				http.Error(w, "forbidden: cross-site request", http.StatusForbidden)
+				return
+			}
+		}
+		next(w, r)
 	}
+}
+
+func isStateChanging(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	default:
+		return true
+	}
+}
+
+// sameOriginRequest 拒绝浏览器明确标记的跨站请求与不透明来源；
+// 跨站表单/脚本已先被自定义头 + JSON 类型拦截，这里不再依赖可能被网关改写的 Host。
+func sameOriginRequest(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		origin = strings.TrimSpace(r.Header.Get("Referer"))
+	}
+	if origin == "null" {
+		return false
+	}
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	return err == nil && u.Scheme != "" && u.Host != ""
 }
 
 // MaskToken 只保留令牌前 4 位，其余打码。用于日志与管理页默认展示，避免明文密钥外泄。
@@ -150,30 +205,125 @@ func iconVersion(v string) string {
 
 func (a *admin) handleState(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]any{
-		"hostname":          a.Hostname,
-		"version":           a.Version,
-		"uptime_sec":        int64(time.Since(a.Start).Seconds()),
-		"token_masked":      MaskToken(a.Tok.Get()),    // 完整令牌只经管理员接口 /api/token 下发
-		"iface":             a.Col.NetIface(),          // 手动指定（空=自动）
-		"iface_effective":   a.Col.NetIfaceEffective(), // 实际生效
-		"ifaces":            a.Col.NetIfaces(),
-		"net_speeds":        a.Col.NetSpeeds(),         // 手动填写的协商速率（网卡名 → Mbps）
-		"speed_effective":   a.Col.NetSpeedEffective(), // 生效网卡的协商速率（0=未知）
-		"gpu_status":        a.Col.GPUStatus(),         // 显卡采集状态（正常/驱动未加载/设备未就绪…）
-		"collector_running": a.Col.Running(),           // 采集循环是否已启动
-		"last_sample_sec":   a.Col.LastSampleAgo(),     // 距最近一次采样的秒数（-1=尚未采样）
-		"service_port":      a.ServicePort,
-		"client_version":    a.ClientVersion,
-		"client_size":       a.ClientSize,
-		"client_sha256":     a.ClientSHA256,
-		"client_available":  a.ClientSize > 0,
-		"clients_online":    a.clientsOnline(),
+		"hostname":           a.Hostname,
+		"version":            a.Version,
+		"uptime_sec":         int64(time.Since(a.Start).Seconds()),
+		"token_masked":       MaskToken(a.Tok.Get()),    // 完整令牌只经管理员接口 /api/token 下发
+		"iface":              a.Col.NetIface(),          // 手动指定（空=自动）
+		"iface_effective":    a.Col.NetIfaceEffective(), // 实际生效
+		"ifaces":             a.Col.NetIfaces(),
+		"net_speeds":         a.Col.NetSpeeds(),         // 手动填写的协商速率（网卡名 → Mbps）
+		"speed_effective":    a.Col.NetSpeedEffective(), // 生效网卡的协商速率（0=未知）
+		"gpu_status":         a.Col.GPUStatus(),         // 显卡采集状态（正常/驱动未加载/设备未就绪…）
+		"collector_running":  a.Col.Running(),           // 采集循环是否正在运行（空闲休眠时为 false）
+		"collector_sleeping": a.Col.Sleeping(),          // 无连接空闲休眠中
+		"last_sample_sec":    a.Col.LastSampleAgo(),     // 距最近一次采样的秒数（-1=尚未采样）
+		"service_port":       a.ServicePort,
+		"client_version":     a.ClientVersion,
+		"client_size":        a.ClientSize,
+		"client_sha256":      a.ClientSHA256,
+		"client_available":   a.ClientSize > 0,
+		"clients_online":     a.clientsOnline(),
+		"allow_external":     a.Access.AllowExternal(),
 	})
+}
+
+// handleExternal 读取或修改「允许外网连接」开关；修改立即持久化并作用于数据服务。
+func (a *admin) handleExternal(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, map[string]any{"allow_external": a.Access.AllowExternal()})
+	case http.MethodPost:
+		if a.Access == nil {
+			http.Error(w, "access policy unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var req struct {
+			Allow *bool `json:"allow_external"`
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Allow == nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if err := a.Access.SetAllowExternal(*req.Allow); err != nil {
+			log.Printf("external setting save failed: %v", err)
+			http.Error(w, "save failed", http.StatusInternalServerError)
+			return
+		}
+		log.Printf("external connection allowed=%v", *req.Allow)
+		writeJSON(w, map[string]any{"ok": true, "allow_external": a.Access.AllowExternal()})
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 // handleTokenPlain 返回完整配对令牌，供管理页「显示/复制」（仅管理员可访问）。
 func (a *admin) handleTokenPlain(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]any{"token": a.Tok.Get()})
+}
+
+// remoteCookieNames 是飞牛网关会话所需的白名单 Cookie。
+// ost/osrt 是新版 ticket-cookie 登录态的网关会话 Cookie。
+var remoteCookieNames = map[string]bool{
+	"fnos-token":      true,
+	"fnos-long-token": true,
+	"ost":             true,
+	"osrt":            true,
+}
+
+// handleRemote 返回可带回电脑端的网关会话 Cookie（仅 fnos-token / fnos-long-token）。
+// 浏览器打开管理页时，网关会把用户 Cookie 一并转发；这里只挑白名单项，避免把其它
+// 应用的 Cookie 一并带出。
+func safeCookieName(name string) string {
+	var b strings.Builder
+	for _, c := range name {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' {
+			b.WriteRune(c)
+		} else {
+			b.WriteByte('?')
+		}
+		if b.Len() >= 40 {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return "?"
+	}
+	return b.String()
+}
+
+func (a *admin) handleRemote(w http.ResponseWriter, r *http.Request) {
+	var parts []string
+	var names []string
+	var otherNames []string
+	headers := r.Header.Values("Cookie")
+	total := 0
+	for _, h := range headers {
+		for _, kv := range strings.Split(h, ";") {
+			if strings.TrimSpace(kv) == "" {
+				continue
+			}
+			total++
+			name, val, ok := strings.Cut(strings.TrimSpace(kv), "=")
+			name = strings.TrimSpace(name)
+			if !ok {
+				continue
+			}
+			if !remoteCookieNames[name] {
+				if len(otherNames) < 12 {
+					otherNames = append(otherNames, safeCookieName(name))
+				}
+				continue
+			}
+			names = append(names, name)
+			parts = append(parts, name+"="+strings.TrimSpace(val))
+		}
+	}
+	// 只记录 Cookie 头数量与名称，不记录值，便于确认网关是否转发了会话 Cookie。
+	log.Printf("remote cookie headers=%d total=%d names=%v other=%v", len(headers), total, names, otherNames)
+	writeJSON(w, map[string]any{"cookie": strings.Join(parts, "; ")})
 }
 
 // handleUsage 返回本应用进程自身的 CPU 与内存占用，供管理页顶栏展示。

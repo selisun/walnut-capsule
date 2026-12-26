@@ -9,7 +9,7 @@ impl CapsuleView {
         let Some(font) = font else { return };
         fill_round(px, 0.0, 0.0, PILL_W as f32, PILL_H as f32, PILL_R, BG);
 
-        if !frame.has_data {
+        if !frame.has_data || !frame.conn.is_online() {
             let (text, c) = status_text(frame.conn, frame.dark);
             let tw = font.measure(FONT_SIZE, &text);
             let bl = PILL_H as f32 / 2.0 + font.ascent(FONT_SIZE) * 0.36;

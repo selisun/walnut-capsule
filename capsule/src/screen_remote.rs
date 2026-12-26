@@ -5,16 +5,9 @@
 //! 由 NAS 落盘 `screen/config.toml` 并重启自己的小屏进程——
 //! 与电脑端「写本地配置 + 重启本地进程」完全同构，只是动作发生在对端。
 //!
-//! 不引入新 crate：手写最小 HTTP/1.1 请求，令牌放 `Authorization` 头。
-
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+//! 统一走 HTTPS（WinHTTP，局域网自签证书仅对本地/内网主机放宽），令牌放 `?token=`。
 
 use crate::config::{NasConfig, ScreenConfig};
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const IO_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// 客户端方向值 → (orientation, flip)。
 ///
@@ -73,54 +66,42 @@ fn build_body(screen: &ScreenConfig) -> String {
     )
 }
 
+/// 局域网 HTTPS 直连下发（`https://<host:port>/screen/config`）。
+fn post_lan(target: &str, token: &str, body: &str) -> Result<(), String> {
+    let base = format!("https://{target}");
+    crate::gateway::post_json(&base, "/screen/config", token, "", "", body)
+}
+
 /// 下发一次设置。失败只返回错误字符串，由调用方决定是否提示；不影响本地功能。
 pub fn push(nas: &NasConfig, screen: &ScreenConfig) -> Result<(), String> {
+    let body = build_body(screen);
+    if nas.is_gateway() {
+        // 网关会话 Cookie 只从 DPAPI 安全存储读取，不读配置里的旧明文字段
+        let cookie = crate::secure_store::load_for(&nas.addr()).unwrap_or_default();
+        if cookie.trim().is_empty() {
+            // 局域网内优先直连 NAS；不可达时提示先完成飞牛账号登录，不再用浏览器页面中继
+            if let Some(direct) = crate::gateway::lan_direct_addr(&nas.addr()) {
+                if let Ok(()) = post_lan(&direct, &nas.token, &body) {
+                    return Ok(());
+                }
+            }
+            return Err("外网连接需要先在设置页点击「飞牛账号登录」".to_string());
+        }
+        return crate::gateway::post_json(
+            &nas.addr(),
+            "/screen/config",
+            &nas.token,
+            &cookie,
+            "",
+            &body,
+        );
+    }
     let host = nas.host.trim();
     if host.is_empty() {
         return Err("未配置 NAS 地址".to_string());
     }
     let target = format!("{host}:{}", nas.port);
-    let addrs = target
-        .to_socket_addrs()
-        .map_err(|e| format!("解析 {target} 失败：{e}"))?;
-
-    let mut stream = None;
-    for addr in addrs {
-        if let Ok(s) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-            stream = Some(s);
-            break;
-        }
-    }
-    let mut stream = stream.ok_or_else(|| format!("连接 {target} 失败"))?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-
-    let body = build_body(screen);
-    let request = format!(
-        "POST /screen/config HTTP/1.1\r\nHost: {target}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        nas.token,
-        body.len(),
-        body
-    );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("发送失败：{e}"))?;
-
-    // 只读状态行与少量响应体，用于给出可读的错误原因
-    let mut buf = [0u8; 512];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let text = String::from_utf8_lossy(&buf[..n]);
-    let status = text.lines().next().unwrap_or("");
-    if status.contains(" 200 ") {
-        return Ok(());
-    }
-    let detail = text
-        .split("\r\n\r\n")
-        .nth(1)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| status.to_string());
-    Err(format!("NAS 返回：{detail}"))
+    post_lan(&target, &nas.token, &body)
 }
 
 #[cfg(test)]
@@ -186,8 +167,10 @@ mod tests {
     fn empty_host_is_rejected_without_connecting() {
         let nas = NasConfig {
             host: "  ".into(),
-            port: 8765,
+            port: 18765,
             token: "t".into(),
+            gateway_cookie: String::new(),
+            gateway_token: String::new(),
         };
         assert!(push(&nas, &screen()).is_err());
     }

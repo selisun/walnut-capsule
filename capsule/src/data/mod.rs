@@ -203,15 +203,39 @@ pub struct Traffic {
     pub dates: Vec<String>,
 }
 
-/// 连接状态，供 UI 显示。
+/// 连接状态（全局权威状态，设置页与桌面胶囊共用同一套显示文案）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnStatus {
     Connecting,
-    Online,
+    /// 已通过局域网直连 NAS 在线
+    OnlineLan,
+    /// 已通过公网（统一网关 / FN Connect）在线
+    OnlinePublic,
     /// 断线，n 秒后重连
     Reconnect(u64),
-    /// 令牌错误 or 403，需重新设置
+    /// 令牌错误或网关鉴权失败
     AuthFailed,
+    /// NAS 端明确返回「external connection disabled」
+    ExternalDisabled,
+    /// 已断开（旧确权页失联场景）
+    Disconnected,
+}
+
+impl ConnStatus {
+    pub fn is_online(&self) -> bool {
+        matches!(self, ConnStatus::OnlineLan | ConnStatus::OnlinePublic)
+    }
+
+    /// 全局统一的五态文案；设置页、胶囊、药丸、三环都必须使用这份文案。
+    pub fn display_text(&self) -> &'static str {
+        match self {
+            ConnStatus::OnlineLan => "局域网连接",
+            ConnStatus::OnlinePublic => "公网连接",
+            ConnStatus::Connecting | ConnStatus::Reconnect(_) => "正在连接",
+            ConnStatus::ExternalDisabled => "NAS 已关闭外网连接",
+            ConnStatus::AuthFailed | ConnStatus::Disconnected => "连接失败",
+        }
+    }
 }
 
 /// 订阅详细程度：收起只订 5 项，展开订全量。
@@ -224,8 +248,8 @@ pub enum Detail {
 /// UI → 数据源 命令。
 pub enum SourceCmd {
     SetDetail(Detail),
-    /// 更换 NAS 地址与配对令牌（"host:port", token），立即重连。
-    SetTarget(String, String),
+    /// 更换 NAS 地址、配对令牌、网关 Cookie 与飞牛登录令牌，立即重连。
+    SetTarget(String, String, String, String),
     Shutdown,
 }
 
@@ -382,6 +406,10 @@ pub struct SourceCtx {
     pub target: String,
     /// 初始配对令牌。
     pub token: String,
+    /// 初始飞牛统一网关会话 Cookie（局域网为空）。
+    pub cookie: String,
+    /// 初始飞牛账号登录令牌（仅旧版统一网关直连使用；新版走浏览器桥接）。
+    pub fnos_token: String,
 }
 
 /// 数据源接口。实现者阻塞运行在自己的线程里，直到 Shutdown。
@@ -406,5 +434,37 @@ pub fn post_update(hwnd: isize) {
             WPARAM(0),
             LPARAM(0),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authoritative_conn_status_has_exactly_five_texts() {
+        let cases = [
+            (ConnStatus::OnlineLan, "局域网连接"),
+            (ConnStatus::OnlinePublic, "公网连接"),
+            (ConnStatus::Connecting, "正在连接"),
+            (ConnStatus::Reconnect(5), "正在连接"),
+            (ConnStatus::ExternalDisabled, "NAS 已关闭外网连接"),
+            (ConnStatus::AuthFailed, "连接失败"),
+            (ConnStatus::Disconnected, "连接失败"),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(status.display_text(), expected);
+        }
+        assert!(ConnStatus::OnlineLan.is_online());
+        assert!(ConnStatus::OnlinePublic.is_online());
+        assert!(!ConnStatus::Connecting.is_online());
+        assert!(!ConnStatus::ExternalDisabled.is_online());
+    }
+
+    #[test]
+    fn lan_online_and_public_online_are_distinct() {
+        assert_ne!(ConnStatus::OnlineLan, ConnStatus::OnlinePublic);
+        assert_eq!(ConnStatus::OnlineLan.display_text(), "局域网连接");
+        assert_eq!(ConnStatus::OnlinePublic.display_text(), "公网连接");
     }
 }

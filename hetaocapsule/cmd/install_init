@@ -2,6 +2,7 @@
 # 安装前脚本：飞牛在用户填完安装向导、解压文件之前调用。
 # 向导字段值可能只在这一阶段注入（如 wizard_service_port），这里先把端口落盘，
 # 供 install_callback 与程序启动时读取；同时记录向导相关环境变量便于排查。
+# 注意：install_callback 会再次校验该端口是否被占用，占用时自动改用空闲端口。
 
 pick_port() {
     for name in wizard_service_port service_port WIZARD_SERVICE_PORT; do

@@ -1081,15 +1081,17 @@ fn wrap_title_bold(
     Some(lines)
 }
 
-/// 标题行连接状态：短标签 + 文字颜色 + 状态灯颜色（在线为绿灯）。
+/// 标题行连接状态：使用全局权威五态文案 + 文字颜色 + 状态灯颜色。
 fn conn_badge(conn: &ConnStatus, dark: bool) -> (String, Color, (u8, u8, u8, u8)) {
-    let (_, text_color) = status_text(conn, dark);
-    match conn {
-        ConnStatus::Online => ("已连接".to_string(), text_color, LEVEL_GREEN),
-        ConnStatus::Connecting => ("连接中…".to_string(), text_color, ACCENT),
-        ConnStatus::Reconnect(n) => (format!("{n}s 后重连"), text_color, WARN),
-        ConnStatus::AuthFailed => ("令牌错误".to_string(), text_color, LEVEL_RED),
-    }
+    let (text, text_color) = status_text(conn, dark);
+    let dot = match conn {
+        ConnStatus::OnlineLan | ConnStatus::OnlinePublic => LEVEL_GREEN,
+        ConnStatus::Connecting | ConnStatus::Reconnect(_) => ACCENT,
+        ConnStatus::AuthFailed | ConnStatus::ExternalDisabled | ConnStatus::Disconnected => {
+            LEVEL_RED
+        }
+    };
+    (text, text_color, dot)
 }
 
 /// 状态灯：实心圆点。
@@ -1385,49 +1387,17 @@ impl CapsuleView {
     }
 }
 
-/// 连接状态文案与颜色。暗色主题下中性色统一取主前景色——apply_dark 只把"深于背景"的
-/// 中性像素提白，中间色（如 FG_DIM 128,135,148）的抗锯齿像素会卡在阈值下方被反相成中灰。
-fn status_text(conn: &ConnStatus, dark: bool) -> (String, Color) {
-    match conn {
-        ConnStatus::Online => {
-            let c = text_c(dark, FG_DIM);
-            ("等待数据…".into(), color(c.0, c.1, c.2, c.3))
+/// 连接状态文案与颜色（与设置页共用 `ConnStatus::display_text` 权威五态）。
+fn status_text(conn: &ConnStatus, _dark: bool) -> (String, Color) {
+    let text = conn.display_text().to_string();
+    let c = match conn {
+        ConnStatus::OnlineLan | ConnStatus::OnlinePublic => LEVEL_GREEN,
+        ConnStatus::Connecting | ConnStatus::Reconnect(_) => ACCENT,
+        ConnStatus::AuthFailed | ConnStatus::ExternalDisabled | ConnStatus::Disconnected => {
+            LEVEL_RED
         }
-        ConnStatus::Connecting => (
-            "正在连接 NAS…".into(),
-            color(ACCENT.0, ACCENT.1, ACCENT.2, ACCENT.3),
-        ),
-        ConnStatus::Reconnect(n) => (
-            format!("已断开，{n}s 后重连"),
-            color(WARN.0, WARN.1, WARN.2, WARN.3),
-        ),
-        ConnStatus::AuthFailed => (
-            "配对令牌错误".into(),
-            color(LEVEL_RED.0, LEVEL_RED.1, LEVEL_RED.2, LEVEL_RED.3),
-        ),
-    }
-}
-
-/// 竖排细长条（宽 96）用的短状态文案：长句放不下。
-fn status_text_short(conn: &ConnStatus, dark: bool) -> (String, Color) {
-    match conn {
-        ConnStatus::Online => {
-            let c = text_c(dark, FG_DIM);
-            ("等待数据".into(), color(c.0, c.1, c.2, c.3))
-        }
-        ConnStatus::Connecting => (
-            "连接中…".into(),
-            color(ACCENT.0, ACCENT.1, ACCENT.2, ACCENT.3),
-        ),
-        ConnStatus::Reconnect(n) => (
-            format!("{n}s 后重连"),
-            color(WARN.0, WARN.1, WARN.2, WARN.3),
-        ),
-        ConnStatus::AuthFailed => (
-            "令牌错误".into(),
-            color(LEVEL_RED.0, LEVEL_RED.1, LEVEL_RED.2, LEVEL_RED.3),
-        ),
-    }
+    };
+    (text, color(c.0, c.1, c.2, c.3))
 }
 
 fn disk_io_sum(s: &Snapshot) -> (u64, u64) {

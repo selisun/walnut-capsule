@@ -1,24 +1,27 @@
-﻿appname=hetaocapsule
-version=0.3.4
+appname=hetaocapsule
+version=0.3.33
 display_name=核桃胶囊
-desc=<p>核桃胶囊是一款轻量 NAS 状态监控应用：在电脑桌面以悬浮胶囊实时显示 NAS 的 CPU、内存、网络速率、硬盘读写与存储卷用量。</p><p>应用内置管理页，可查看并复制配对令牌、选择监控网卡、手动设置网卡协商速率、查看运行日志，并可前往官网下载 Windows 电脑客户端。数据仅在局域网内传输，不监听公网、不收集任何用户数据。</p>
+desc=<p>核桃胶囊是一款轻量 NAS 状态监控应用：在电脑桌面以悬浮胶囊实时显示 NAS 的 CPU、内存、网络速率、硬盘读写与存储卷用量。</p><p>应用内置管理页，可查看并复制配对令牌、选择监控网卡、手动设置网卡协商速率、查看运行日志，并可前往官网下载 Windows 电脑客户端。支持通过飞牛统一网关在电脑端外网连接，不上传云端、不收集任何用户数据。</p>
 platform=x86
 source=thirdparty
 maintainer=蓝胖纸
 maintainer_url=https://github.com/selisun/walnut-capsule
 distributor=蓝胖纸
-distributor_url=https://blog.mzl.cc
+distributor_url=https://hetao.mzl.cc
 icon_url=https://raw.githubusercontent.com/selisun/walnut-capsule/main/hetaocapsule/ICON_256.PNG
-# service_port 仅是名义默认值：实际监听端口由安装向导填写并写入 ${TRIM_PKGVAR}/port，
-# 因此不开平台端口占用检查（checkport=false），否则会拿 8765 误判用户自选端口。
-service_port=8765
+# 默认监听端口改为 18765：原 8765 在 fnOS 上会与 nas-ai-downloader 冲突。
+# 声明服务端口并开启平台端口占用检查（checkport=true）；安装脚本与启动脚本还会
+# 在安装时、启动前再次检测端口占用，被占用时自动切换空闲端口并写回 ${TRIM_PKGVAR}/port。
+service_port=18765
 desktop_uidir=ui
 desktop_applaunchname=hetaocapsule.Application
-checkport=false
+checkport=true
 # 本应用不使用用户文件/目录授权功能，隐藏设置页里无意义的"授权目录"项
 disable_authorization_path=true
+# 原生应用 + 禁用授权路径：FN Connect 外网访问直接反代到 service_port，由应用自身配对令牌鉴权（不强制飞牛登录 Cookie）
+native_app=true
 # 桌面管理页走飞牛统一网关（/app/hetaocapsule），需 1.1.3100+
 # 注意：appname 不能含点（如 com.hetao.capsule），否则 appcenter 不解析 gateway 字段导致桌面图标 404
 os_min_version=1.1.3100
 ctl_stop=true
-changelog=【Nas端】新增连接管理功能可查看和管理已连接的客户端电脑，优化Nas端UI显示。【电脑端】新增胶囊主题配色，关于页新增检查更新应用可直接下载，新增两款小屏主题。【修复】修复双端显示主题网络数值显示错误的问题，修复已知问题。
+changelog=【新增】NAS端公网连接开关。电脑端支持公网域名、FN ID连接NAS。【优化】管理页手机版支持滑动切换页面。

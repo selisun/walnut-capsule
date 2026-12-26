@@ -139,6 +139,12 @@ pub struct NasConfig {
     /// 配对令牌：与服务端 CAPSULE_TOKEN / 启动日志中的令牌一致
     #[serde(default)]
     pub token: String,
+    /// 飞牛统一网关会话 Cookie（浏览器确权或 NAS 续期所得；局域网连接为空）
+    #[serde(default)]
+    pub gateway_cookie: String,
+    /// 飞牛账号登录令牌（仅旧版外网网关连接使用；新版走浏览器确权桥接）
+    #[serde(default)]
+    pub gateway_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,6 +353,8 @@ impl Default for NasConfig {
             host: default_host(),
             port: default_port(),
             token: String::new(),
+            gateway_cookie: String::new(),
+            gateway_token: String::new(),
         }
     }
 }
@@ -355,7 +363,7 @@ fn default_host() -> String {
     "192.168.1.100".to_string()
 }
 fn default_port() -> u16 {
-    8765
+    18765
 }
 fn default_opacity() -> f32 {
     1.0
@@ -396,42 +404,182 @@ fn default_screen_position() -> String {
 
 impl NasConfig {
     pub fn addr(&self) -> String {
+        let h = self.host.trim();
+        if crate::gateway::is_gateway_addr(h) {
+            return h.trim_end_matches('/').to_string();
+        }
         format!("{}:{}", self.host, self.port)
     }
+    /// 是否经飞牛统一网关（外网）连接。
+    pub fn is_gateway(&self) -> bool {
+        crate::gateway::is_gateway_addr(self.addr().as_str())
+    }
+    /// 顶栏展示用的主机名：飞牛网关主域名显示 FN ID，不暴露完整内部路径。
+    pub fn display_host(&self) -> String {
+        if self.is_gateway() {
+            if let Some(id) = crate::gateway::fn_id_from_gateway_url(self.addr().as_str()) {
+                return id;
+            }
+            if let Ok(u) = crate::gateway::parse_url(self.addr().as_str()) {
+                let default_port = if u.secure { 443 } else { 80 };
+                let host = if u.host.contains(':') {
+                    format!("[{}]", u.host)
+                } else {
+                    u.host
+                };
+                return if u.port == default_port {
+                    host
+                } else {
+                    format!("{host}:{}", u.port)
+                };
+            }
+        }
+        self.host.clone()
+    }
+    /// 设置窗连接输入框的回显：FN ID 优先；局域网旧配置仍显示原 host:port。
+    pub fn input_addr(&self) -> String {
+        if self.is_gateway() {
+            if let Some(id) = crate::gateway::fn_id_from_gateway_url(self.addr().as_str()) {
+                return id;
+            }
+        }
+        self.addr()
+    }
     /// 是否尚未配置：令牌为空，或地址仍是占位默认值。
-    /// 注意：端口 8765 是正常默认端口，不能作为“未配置”的判据（否则每次启动都弹设置窗）。
+    /// 注意：端口 18765 是正常默认端口，不能作为“未配置”的判据（否则每次启动都弹设置窗）。
     pub fn needs_setup(&self) -> bool {
         self.token.trim().is_empty() || self.host == default_host()
     }
-    /// 解析 "host" 或 "host:port"。
+    /// 解析地址：
+    /// - FN ID / FN 域名：解析为飞牛统一网关地址
+    /// - 域名：自动补全 `https://`，走飞牛统一网关授权
+    /// - 内网 IP（可带端口/协议）：规范为内网直连 `host:port`，不补 `https://`
+    /// - 公网 IP：禁止连接，返回 false
     pub fn set_addr(&mut self, s: &str) -> bool {
-        let s = s.trim().trim_start_matches("ws://").trim_matches('/');
+        let s = s.trim();
         if s.is_empty() {
             return false;
         }
-        match s.rsplit_once(':') {
-            Some((h, p)) if !h.is_empty() => match p.parse::<u16>() {
-                Ok(port) => {
-                    self.host = h.to_string();
-                    self.port = port;
-                    true
+        if let Some(url) = crate::gateway::fn_id_gateway_url(s) {
+            // 地址变化则旧会话不再适用
+            if url != self.addr() {
+                self.gateway_cookie.clear();
+                self.gateway_token.clear();
+            }
+            self.host = url;
+            return true;
+        }
+        use crate::gateway::AddrKind;
+        match crate::gateway::addr_kind(s) {
+            AddrKind::PublicIp => false,
+            AddrKind::LanIp => self.set_lan_addr(s),
+            AddrKind::Domain => {
+                let Some(url) = crate::gateway::normalize_domain_gateway_url(s) else {
+                    return false;
+                };
+                // 设置窗原样提交网关地址时保留已有会话；地址变化则旧会话不再适用
+                if url != self.addr() {
+                    self.gateway_cookie.clear();
+                    self.gateway_token.clear();
                 }
-                Err(_) => {
-                    // "host" 中无端口（IPv4/域名不含冒号时 rsplit 不会误判）
-                    if s.parse::<u16>().is_err() && !s.contains(':') {
-                        self.host = s.to_string();
-                        true
-                    } else {
-                        false
-                    }
-                }
-            },
-            _ => {
-                self.host = s.to_string();
+                self.host = url;
                 true
             }
         }
     }
+
+    /// 内网 IP 直连地址归一：去掉协议与路径，只保留 host 与端口。
+    fn set_lan_addr(&mut self, s: &str) -> bool {
+        let lower = s.to_ascii_lowercase();
+        let has_scheme = lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("ws://")
+            || lower.starts_with("wss://");
+        if has_scheme {
+            let Ok(u) = crate::gateway::parse_url(s) else {
+                return false;
+            };
+            let port = if u.secure {
+                u.port
+            } else {
+                match u.port {
+                    80 => 443,
+                    5666 => 5667,
+                    p => p,
+                }
+            };
+            let host = if u.host.contains(':') {
+                format!("[{}]", u.host)
+            } else {
+                u.host
+            };
+            self.gateway_cookie.clear();
+            self.gateway_token.clear();
+            self.host = host;
+            self.port = port;
+            return true;
+        }
+        let s = s.trim_start_matches("ws://").trim_matches('/');
+        if s.is_empty() {
+            return false;
+        }
+        // 方括号 IPv6：[host]:port / [host]
+        if let Some(rest) = s.strip_prefix('[') {
+            let Some(end) = rest.find(']') else {
+                return false;
+            };
+            let host = &rest[..end];
+            let tail = &rest[end + 1..];
+            let port = if tail.is_empty() {
+                self.port
+            } else if let Some(p) = tail.strip_prefix(':') {
+                match p.parse::<u16>() {
+                    Ok(p) => p,
+                    Err(_) => return false,
+                }
+            } else {
+                return false;
+            };
+            self.gateway_cookie.clear();
+            self.gateway_token.clear();
+            self.host = format!("[{host}]");
+            self.port = port;
+            return true;
+        }
+        match s.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() && !h.contains(':') => match p.parse::<u16>() {
+                Ok(port) => {
+                    self.host = h.to_string();
+                    self.port = port;
+                    self.gateway_cookie.clear();
+                    self.gateway_token.clear();
+                    true
+                }
+                Err(_) => false,
+            },
+            Some(_) => false,
+            None => {
+                self.host = s.to_string();
+                self.gateway_cookie.clear();
+                self.gateway_token.clear();
+                true
+            }
+        }
+    }
+}
+
+/// 浏览器确权桥接得到的外网飞牛会话凭据，待 UI 线程写入配置并落盘。
+static PENDING_GW_CRED: std::sync::Mutex<Option<(String, String, String)>> =
+    std::sync::Mutex::new(None);
+
+pub fn queue_gateway_cred(target: String, fnos: String, cookie: String) {
+    if let Ok(mut g) = PENDING_GW_CRED.lock() {
+        *g = Some((target, fnos, cookie));
+    }
+}
+
+pub fn take_gateway_cred() -> Option<(String, String, String)> {
+    PENDING_GW_CRED.lock().ok().and_then(|mut g| g.take())
 }
 
 pub fn config_path() -> PathBuf {
@@ -464,6 +612,17 @@ fn migrate(cfg: &mut Config) {
         cfg.screen.position = SCREEN_POSITION_PC.to_string();
     }
     cfg.screen.brightness = cfg.screen.brightness.clamp(10, 100);
+    // 网关地址统一强制 https；自定义域名补齐应用入口路径；旧地址变化后旧会话不再适用
+    // （公网 IP 配置保持原样，由界面/连接入口统一禁止；内网 IP 直连不变）
+    if crate::gateway::is_gateway_addr(&cfg.nas.host) {
+        let normalized = crate::gateway::normalize_domain_gateway_url(&cfg.nas.host)
+            .unwrap_or_else(|| crate::gateway::force_https(&cfg.nas.host));
+        if normalized != cfg.nas.host {
+            cfg.nas.host = normalized;
+            cfg.nas.gateway_cookie.clear();
+            cfg.nas.gateway_token.clear();
+        }
+    }
 }
 
 pub fn load() -> Config {
@@ -471,6 +630,15 @@ pub fn load() -> Config {
     match std::fs::read_to_string(&path) {
         Ok(text) => match toml::from_str::<Config>(&text) {
             Ok(mut cfg) => {
+                if cfg.nas.token.starts_with("dpapi:") {
+                    match crate::secure_store::unprotect_text(&cfg.nas.token) {
+                        Some(plain) => cfg.nas.token = plain,
+                        None => {
+                            // 解密失败时不把密文当令牌使用，按未填写处理
+                            cfg.nas.token.clear();
+                        }
+                    }
+                }
                 migrate(&mut cfg);
                 cfg
             }
@@ -490,7 +658,13 @@ pub fn load() -> Config {
 }
 
 pub fn save(cfg: &Config) -> std::io::Result<()> {
-    let text = toml::to_string_pretty(cfg).unwrap_or_default();
+    let mut out = cfg.clone();
+    if !cfg.nas.token.is_empty() && !cfg.nas.token.starts_with("dpapi:") {
+        if let Some(enc) = crate::secure_store::protect_text(&cfg.nas.token) {
+            out.nas.token = enc;
+        }
+    }
+    let text = toml::to_string_pretty(&out).unwrap_or_default();
     std::fs::write(config_path(), text)
 }
 
@@ -570,5 +744,141 @@ mod tests {
         cfg.screen.position = SCREEN_POSITION_NAS.to_string();
         migrate(&mut cfg);
         assert_eq!(cfg.screen.position, SCREEN_POSITION_NAS, "合法值不应被改写");
+    }
+
+    #[test]
+    fn fn_id_resolves_to_gateway_url() {
+        let mut nas = NasConfig {
+            token: "t".into(),
+            ..NasConfig::default()
+        };
+        assert!(nas.set_addr("demo"));
+        assert_eq!(nas.addr(), "https://demo.5ddd.com/app/hetaocapsule");
+        assert!(nas.is_gateway());
+        assert_eq!(nas.display_host(), "demo");
+        assert_eq!(nas.input_addr(), "demo");
+        assert!(!nas.needs_setup());
+
+        // 设置窗原样提交同一 FN ID 时保留会话；换成另一个 FN ID 则清空旧会话
+        nas.gateway_cookie = "fnos-token=abc; fnos-long-token=def".into();
+        nas.gateway_token = "fnos-token-value".into();
+        assert!(nas.set_addr("demo"));
+        assert_eq!(nas.gateway_cookie, "fnos-token=abc; fnos-long-token=def");
+        assert!(nas.set_addr("demo.5ddd.com"));
+        assert_eq!(nas.gateway_cookie, "fnos-token=abc; fnos-long-token=def");
+        assert!(nas.set_addr("other"));
+        assert_eq!(nas.addr(), "https://other.5ddd.com/app/hetaocapsule");
+        assert!(nas.gateway_cookie.is_empty());
+        assert!(nas.gateway_token.is_empty());
+
+        // 改成局域网地址同样清空会话
+        nas.gateway_cookie = "fnos-token=abc".into();
+        nas.gateway_token = "tok".into();
+        assert!(nas.set_addr("192.168.1.2:18765"));
+        assert!(nas.gateway_cookie.is_empty());
+        assert!(nas.gateway_token.is_empty());
+        assert_eq!(nas.addr(), "192.168.1.2:18765");
+        assert!(!nas.is_gateway());
+
+        // FN Connect 应用子域名直连（不带应用路径）
+        assert!(nas.set_addr("https://hetaocapsule.demo.5ddd.com"));
+        assert_eq!(nas.addr(), "https://hetaocapsule.demo.5ddd.com");
+        assert!(nas.set_addr("hetaocapsule.demo.fnnas.net"));
+        assert_eq!(nas.addr(), "https://hetaocapsule.demo.fnnas.net");
+    }
+
+    #[test]
+    fn legacy_plain_address_still_works() {
+        let mut nas = NasConfig::default();
+        assert!(nas.set_addr("192.168.1.5"));
+        assert_eq!(nas.addr(), "192.168.1.5:18765");
+        assert!(nas.set_addr("192.168.1.5:9000"));
+        assert_eq!(nas.addr(), "192.168.1.5:9000");
+        assert!(nas.set_addr("ws://192.168.1.5:9000"));
+        assert_eq!(nas.addr(), "192.168.1.5:9000");
+        // 域名自动补全 https:// 并补齐飞牛应用入口路径
+        let mut nas = NasConfig::default();
+        assert!(nas.set_addr("nas.local"));
+        assert_eq!(nas.addr(), "https://nas.local/app/hetaocapsule");
+        assert!(nas.is_gateway());
+        assert!(!nas.set_addr("  "));
+        assert!(!nas.set_addr("host:notaport"));
+        // 外网连接码已下线
+        assert!(!nas.set_addr("hetao-gw://eyJ1IjoiaHR0cHM6Ly9hLmV4YW1wbGUifQ"));
+    }
+
+    #[test]
+    fn gateway_addresses_are_forced_to_https() {
+        let mut nas = NasConfig::default();
+        // 填 http 网关地址归一为 https，端口 5666/80 映射到 5667/443
+        assert!(nas.set_addr("http://nas.example.com:5666/app/hetaocapsule"));
+        assert_eq!(nas.addr(), "https://nas.example.com:5667/app/hetaocapsule");
+
+        assert!(nas.set_addr("http://nas.example.com:80/app/hetaocapsule"));
+        assert_eq!(nas.addr(), "https://nas.example.com/app/hetaocapsule");
+
+        // 裸域名自动补全 https:// 并补齐应用入口路径
+        assert!(nas.set_addr("nas.example.com"));
+        assert_eq!(nas.addr(), "https://nas.example.com/app/hetaocapsule");
+        assert!(nas.is_gateway());
+        assert!(nas.set_addr("nas.example.com:8443"));
+        assert_eq!(nas.addr(), "https://nas.example.com:8443/app/hetaocapsule");
+
+        // 自定义域名已带 https 但缺应用路径时也补齐（/health 与 /ws 都在该路径下）
+        assert!(nas.set_addr("https://fn.mzl.cc"));
+        assert_eq!(nas.addr(), "https://fn.mzl.cc/app/hetaocapsule");
+        assert!(nas.is_gateway());
+
+        // 内网 IP 保持直连，不补 https://
+        assert!(nas.set_addr("http://192.168.1.9:5666/app/hetaocapsule"));
+        assert_eq!(nas.addr(), "192.168.1.9:5667");
+        assert!(!nas.is_gateway());
+        assert!(nas.set_addr("172.20.1.8:18765"));
+        assert_eq!(nas.addr(), "172.20.1.8:18765");
+        assert!(!nas.is_gateway());
+
+        // 公网 IP 一律禁止连接（裸 IP 或带协议均拒绝）
+        assert!(!nas.set_addr("https://203.0.113.179:11689"));
+        assert!(!nas.set_addr("203.0.113.179:11689"));
+        assert!(!nas.set_addr("8.8.8.8"));
+        assert_eq!(nas.addr(), "172.20.1.8:18765");
+        assert!(crate::gateway::is_public_ip_addr(
+            "https://203.0.113.179:11689"
+        ));
+
+        // 旧配置中的 http 网关地址在 migrate 时迁移
+        let mut cfg = Config::default();
+        cfg.nas.host = "http://nas.example.com:5666/app/hetaocapsule".to_string();
+        cfg.nas.gateway_cookie = "old=1".to_string();
+        cfg.nas.gateway_token = "oldtok".to_string();
+        migrate(&mut cfg);
+        assert_eq!(
+            cfg.nas.host,
+            "https://nas.example.com:5667/app/hetaocapsule"
+        );
+        assert!(cfg.nas.gateway_cookie.is_empty());
+        assert!(cfg.nas.gateway_token.is_empty());
+
+        // 旧配置中的公网 IP 保持原样，但会被识别为禁止连接
+        let mut cfg = Config::default();
+        cfg.nas.host = "203.0.113.179".to_string();
+        cfg.nas.port = 11689;
+        migrate(&mut cfg);
+        assert_eq!(cfg.nas.addr(), "203.0.113.179:11689");
+        assert!(crate::gateway::is_public_ip_addr(&cfg.nas.addr()));
+
+        // 已保存的自定义域名地址迁移时补齐应用入口路径
+        let mut cfg = Config::default();
+        cfg.nas.host = "https://fn.mzl.cc".to_string();
+        migrate(&mut cfg);
+        assert_eq!(cfg.nas.addr(), "https://fn.mzl.cc/app/hetaocapsule");
+
+        // 局域网 IP 仍保持直连，不强制网关授权
+        let mut cfg = Config::default();
+        cfg.nas.host = "192.168.1.5".to_string();
+        cfg.nas.port = 18765;
+        migrate(&mut cfg);
+        assert_eq!(cfg.nas.addr(), "192.168.1.5:18765");
+        assert!(!cfg.nas.is_gateway());
     }
 }

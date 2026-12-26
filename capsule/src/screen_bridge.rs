@@ -472,7 +472,7 @@ pub fn run_push_loop(
 
         let (snapshot, online, has_data, nas_host) = match shared.read() {
             Ok(guard) => {
-                let online = guard.conn == data::ConnStatus::Online;
+                let online = guard.conn.is_online();
                 (
                     guard.snap.clone(),
                     online,
@@ -1071,7 +1071,7 @@ mod tests {
 
     fn online_shared(has_data: bool) -> Arc<RwLock<data::SharedState>> {
         let mut state = data::SharedState::default();
-        state.conn = data::ConnStatus::Online;
+        state.conn = data::ConnStatus::OnlinePublic;
         state.has_data = has_data;
         state.snap = Arc::new(fixture_source());
         Arc::new(RwLock::new(state))

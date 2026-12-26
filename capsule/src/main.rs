@@ -5,12 +5,16 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod bridge;
 mod config;
 mod data;
 mod fmt;
 mod font;
+mod gateway;
+mod gateway_login;
 mod icons;
 mod pc_metrics;
+mod secure_store;
 // B-10 P1：快照映射与 IPC 编码。P2 才接入管道，故先允许未使用告警。
 #[allow(dead_code)]
 mod screen_bridge;
@@ -54,9 +58,12 @@ fn acquire_single_instance() -> bool {
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
 
-    let name: Vec<u16> = "Local\\HetaoCapsule.SingleInstance\0"
-        .encode_utf16()
-        .collect();
+    // 隔离测试实例可通过环境变量使用独立互斥体，避免与正式客户端互斥。
+    let mutex = match std::env::var("HETAO_CAPSULE_INSTANCE") {
+        Ok(v) if !v.trim().is_empty() => format!("Local\\HetaoCapsule.Test.{}\0", v.trim()),
+        _ => "Local\\HetaoCapsule.SingleInstance\0".to_string(),
+    };
+    let name: Vec<u16> = mutex.encode_utf16().collect();
     unsafe {
         match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
             Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,

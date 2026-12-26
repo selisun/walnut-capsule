@@ -22,15 +22,21 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 #[allow(dead_code)]
-fn dbg_log(s: &str) {
+pub(crate) fn dbg_log(s: &str) {
     use std::time::{SystemTime, UNIX_EPOCH};
     let t = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
+    let path = std::env::var("HETAO_CAPSULE_DEBUG_LOG").unwrap_or_else(|_| {
+        std::env::temp_dir()
+            .join("htc_debug.log")
+            .to_string_lossy()
+            .into_owned()
+    });
     let _ = OpenOptions::new()
         .create(true)
         .append(true)
-        .open("C:/Users/nmche/AppData/Local/Temp/htc_debug.log")
+        .open(path)
         .and_then(|mut f| writeln!(f, "{}.{:03} {}", t.as_secs() % 10000, t.subsec_millis(), s));
 }
 use windows::core::PCWSTR;
@@ -310,7 +316,7 @@ const CAPSULE_W: u32 = capsule_view::RINGS_W;
 const CAPSULE_H: u32 = 52;
 
 /// 主入口。阻塞直到进程退出。
-pub fn run(config: Config) {
+pub fn run(mut config: Config) {
     // UIA 客户端需要 COM；UI 线程消息循环本就按 STA 运行，这里初始化一次。
     // 已被别的模式初始化时返回 RPC_E_CHANGED_MODE，忽略即可。
     unsafe {
@@ -375,7 +381,7 @@ pub fn run(config: Config) {
                 return;
             }
         };
-        sh.nas_host = config.nas.host.clone();
+        sh.nas_host = config.nas.display_host();
         sh.dark = config.capsule.theme_dark();
         sh.cards = config.capsule.cards;
         sh.big = config.capsule.expand_big();
@@ -405,6 +411,35 @@ pub fn run(config: Config) {
     }
     let addr = config.nas.addr();
     let token = config.nas.token.clone();
+    // 网关会话凭据只从 DPAPI 安全存储读取；旧配置里的明文字段先迁移再清空。
+    let mut cookie = String::new();
+    if crate::gateway::is_gateway_addr(&addr) {
+        let legacy_cookie = config.nas.gateway_cookie.trim().to_string();
+        if !legacy_cookie.is_empty() && crate::secure_store::load_for(&addr).is_none() {
+            let session = crate::secure_store::GatewaySession {
+                target: crate::secure_store::normalize_target(&addr),
+                cookie: legacy_cookie,
+            };
+            if let Err(e) = crate::secure_store::save(&session) {
+                eprintln!("[App] 迁移旧网关会话到安全存储失败：{e}");
+            }
+        }
+        cookie = crate::secure_store::load_for(&addr).unwrap_or_default();
+    }
+    if !config.nas.gateway_cookie.is_empty() || !config.nas.gateway_token.is_empty() {
+        config.nas.gateway_cookie.clear();
+        config.nas.gateway_token.clear();
+        if let Err(e) = crate::config::save(&config) {
+            eprintln!("[App] 清除旧明文网关凭据失败：{e}");
+        }
+    }
+    let fnos_token = String::new();
+    let has_session_cookie = crate::gateway::is_gateway_addr(&addr) && !cookie.trim().is_empty();
+    let account_status = if has_session_cookie && !token.trim().is_empty() {
+        AccountStatus::Checking
+    } else {
+        AccountStatus::LoggedOut
+    };
 
     let state = AppState {
         hwnd,
@@ -431,6 +466,7 @@ pub fn run(config: Config) {
         label_font: HFONT(null_mut()),
         mono_font: HFONT(null_mut()),
         strong_font: HFONT(null_mut()),
+        fnos_name_font: HFONT(null_mut()),
         settings_tab: 0,
         theme_scroll: 0,
         capsule_theme_count: 0,
@@ -438,6 +474,9 @@ pub fn run(config: Config) {
         settings_hint_on: usize::MAX,
         about_copied_until: None,
         conn_test_status: None,
+        account_status,
+        account_note: None,
+        account_prev: account_status,
         last_seq: 0,
         pin_anchor: None,
         pin_hidden: false,
@@ -453,6 +492,7 @@ pub fn run(config: Config) {
         net_peak: (0, 0),
         fs_hidden: false,
         screen_device: None,
+        bridge_pending: 0,
     };
 
     let raw = Box::into_raw(Box::new(state));
@@ -460,8 +500,13 @@ pub fn run(config: Config) {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
     }
 
-    // 首次运行或配置不完整：自动打开设置窗，避免用户看到空白胶囊不知所措。
-    if unsafe { (*raw).config.nas.needs_setup() } {
+    // 仅首次运行/配置不完整时自动打开设置窗；网关缺少登录会话时不再自动弹出。
+    // 授权窗口只由用户手动点击「授权 NAS 账号」拉起。
+    // UI 回归截图可通过环境变量强制打开设置窗；正常启动不打开。
+    let open_settings_for_test = std::env::var("HETAO_CAPSULE_OPEN_SETTINGS")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if unsafe { (*raw).config.nas.needs_setup() } || open_settings_for_test {
         unsafe {
             open_settings(&mut *raw, SettingsAnchor::Panel);
         }
@@ -501,12 +546,26 @@ pub fn run(config: Config) {
     // 数据源在窗口首帧完成后再启动：配合入口处的 WSAStartup 串行预热，
     // 双重保证 winsock 首次连接不与窗口/合成器初始化并发（否则系统侧会
     // 出现约 68MB 的异常内存提交，实测概率性触发）。
+    // 网关且没有安全会话凭据时不再自动打开浏览器，等待用户在设置页点击「飞牛账号登录」。
+    if crate::gateway::is_gateway_addr(&addr)
+        && cookie.trim().is_empty()
+        && !lan_direct_reachable(&addr)
+    {
+        dbg_log("gateway session missing; waiting for fnos login");
+    }
+    // 登录状态必须由真实 /health 验证结果决定，不能只看本地是否存在会话文件。
+    if has_session_cookie && !token.trim().is_empty() {
+        spawn_account_check(hwnd, addr.clone(), token.clone(), cookie.clone());
+    }
+
     let source_handle = WsSource.spawn(SourceCtx {
         hwnd: hwnd.0 as isize,
         state: shared.clone(),
         cmd_rx,
         target: addr,
         token,
+        cookie,
+        fnos_token,
     });
 
     // B-10 P2：native 引擎下后台推送快照给小屏（powershell 引擎下小屏未运行，推送无意义）
@@ -522,11 +581,23 @@ pub fn run(config: Config) {
         }
     }
 
+    crate::gateway_login::shutdown();
     let _ = cmd_tx.send(SourceCmd::Shutdown);
     let _ = source_handle.join();
     unsafe {
         let _ = timeEndPeriod(1);
     }
+}
+
+/// 飞牛账号状态（必须由真实凭据验证/连接结果驱动）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountStatus {
+    LoggedOut,
+    Checking,
+    LoggingIn,
+    LoggedIn,
+    Expired,
+    Unverified,
 }
 
 struct AppState {
@@ -563,6 +634,8 @@ struct AppState {
     mono_font: HFONT,
     /// 强调小字（连接状态 / 测试连接按钮，12px / 600，窗口销毁时释放）
     strong_font: HFONT,
+    /// 授权卡片里的 NAS 设备名（15px / 700，窗口销毁时释放）
+    fnos_name_font: HFONT,
     /// 设置窗当前标签页（0 连接 / 1 胶囊 / 2 胶囊主题 / 3 小屏 / 4 小屏主题 / 5 关于）
     settings_tab: usize,
     /// 主题页滚动偏移（像素，0 = 顶部）
@@ -577,6 +650,12 @@ struct AppState {
     about_copied_until: Option<Instant>,
     /// 最近一次「测试连接」结果（覆盖服务器卡片状态；None = 跟随实时连接）
     conn_test_status: Option<&'static str>,
+    /// 飞牛账号状态：由登录验证、启动 /health 校验、网关鉴权失败与退出登录驱动
+    account_status: AccountStatus,
+    /// 账号状态补充说明（不包含 Cookie / Token / 内部路径）
+    account_note: Option<String>,
+    /// 进入登录中之前的账号状态（重新登录取消失败时恢复）
+    account_prev: AccountStatus,
     last_seq: u64,
     /// 固定在任务栏时的锚点：(收起态左上角 x, 顶边 y, 是否向上展开)
     pin_anchor: Option<(i32, i32, bool)>,
@@ -604,6 +683,8 @@ struct AppState {
     fs_hidden: bool,
     /// 小屏设备最近一次上报的连接状态（None = 未知/未启用）。
     screen_device: Option<bool>,
+    /// 浏览器确权完成后设置窗要执行的动作（FNOS_PURPOSE_*，0 = 无）
+    bridge_pending: u8,
 }
 
 /// 任务栏内的三环子窗口：归属任务栏（owner = Shell_TrayWnd），常驻其上方。
@@ -1351,38 +1432,40 @@ fn poll_update_notice(state: &AppState) {
             ),
         );
     }
-    // 应用内下载完成：设置窗开着就弹窗问一句，否则退回托盘气泡提醒
-    static DL_NOTIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if let crate::update::DownloadState::Done(path) = crate::update::download_state() {
-        if !DL_NOTIFIED.swap(true, Ordering::SeqCst) {
-            if !state.settings_hwnd.is_invalid() {
-                let version = crate::update::available()
-                    .map(|r| r.version)
-                    .unwrap_or_default();
-                let msg: Vec<u16> = format!("新版本 v{version} 已下载完成，是否立即安装？")
-                    .encode_utf16()
-                    .chain(Some(0))
-                    .collect();
-                let title: Vec<u16> = "核桃胶囊".encode_utf16().chain(Some(0)).collect();
-                let choice = unsafe {
-                    MessageBoxW(
-                        state.settings_hwnd,
-                        PCWSTR(msg.as_ptr()),
-                        PCWSTR(title.as_ptr()),
-                        MB_YESNO | MB_ICONQUESTION,
-                    )
+    // 用户在「关于」点了检查更新：查到新版本后自动弹出更新弹窗（仅响应手动检查）
+    if UPDATE_PROMPT_PENDING.load(Ordering::SeqCst) {
+        match crate::update::state() {
+            crate::update::State::Available(_) => {
+                UPDATE_PROMPT_PENDING.store(false, Ordering::SeqCst);
+                open_update_dialog(state, state.settings_hwnd);
+            }
+            crate::update::State::Latest(_) | crate::update::State::Failed => {
+                UPDATE_PROMPT_PENDING.store(false, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+    // 应用内下载完成：自动启动安装包（弹窗点「立即下载」后无需二次确认）
+    static AUTO_INSTALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    match crate::update::download_state() {
+        crate::update::DownloadState::Downloading => {
+            AUTO_INSTALL.store(false, Ordering::SeqCst);
+        }
+        crate::update::DownloadState::Done(path) => {
+            if !AUTO_INSTALL.swap(true, Ordering::SeqCst) {
+                let parent = if !state.settings_hwnd.is_invalid() {
+                    state.settings_hwnd
+                } else {
+                    state.hwnd
                 };
-                if choice == IDYES {
-                    launch_downloaded_installer(state.settings_hwnd, &path);
-                }
-            } else {
-                tray_notify(
-                    state.hwnd,
-                    "新版本已下载",
-                    "安装包已下载，可在「设置 → 关于」点「立即安装」。",
-                );
+                launch_downloaded_installer(parent, &path);
+                close_update_dialog();
             }
         }
+        _ => {}
+    }
+    if let Some(dlg) = update_dialog_hwnd() {
+        sync_update_dialog(dlg);
     }
     // 设置窗打开时同步刷新关于页文字（下载进度 / 结果）
     if !state.settings_hwnd.is_invalid() {
@@ -1439,6 +1522,485 @@ fn refresh_about_update(hwnd: HWND) {
     unsafe {
         let _ = SetWindowTextW(ctl, PCWSTR(text_w.as_ptr()));
         let _ = InvalidateRect(ctl, None, TRUE);
+    }
+}
+
+/// 当前打开的更新弹窗句柄（0 = 未打开）。
+static UPDATE_DLG_HWND: AtomicIsize = AtomicIsize::new(0);
+/// 用户在关于页点了「检查更新」：查到新版本后自动弹更新弹窗（仅一次）。
+static UPDATE_PROMPT_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// 弹窗已同步的下载状态签名，避免定时器每拍无谓重绘。
+static UPDATE_DLG_SIG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn update_dialog_hwnd() -> Option<HWND> {
+    let raw = UPDATE_DLG_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return None;
+    }
+    let h = HWND(raw as *mut c_void);
+    (!h.is_invalid()).then_some(h)
+}
+
+fn close_update_dialog() {
+    if let Some(h) = update_dialog_hwnd() {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    }
+}
+
+fn set_window_text(hwnd: HWND, s: &str) {
+    let wide: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+    }
+}
+
+/// 弹出更新弹窗：展示版本号与更新日志，点「立即下载」后下载，完成时主循环自动安装。
+fn open_update_dialog(state: &AppState, owner: HWND) {
+    unsafe {
+        if let Some(h) = update_dialog_hwnd() {
+            let _ = SetForegroundWindow(h);
+            return;
+        }
+        if owner.is_invalid() || crate::update::available().is_none() {
+            return;
+        }
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(update_dlg_wndproc),
+                hInstance: instance.into(),
+                lpszClassName: {
+                    let v: Vec<u16> = UPDATE_DLG_CLASS.encode_utf16().chain(Some(0)).collect();
+                    PCWSTR(Box::leak(v.into_boxed_slice()).as_ptr())
+                },
+                hIcon: app_icons().0,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut c_void),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: UPDATE_DLG_W,
+            bottom: UPDATE_DLG_H,
+        };
+        let _ = AdjustWindowRect(&mut frame, style, BOOL(0));
+        let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
+        // 在设置窗正中间弹出
+        let mut sr = RECT::default();
+        let _ = GetWindowRect(owner, &mut sr);
+        let x = (sr.left + sr.right - w) / 2;
+        let y = (sr.top + sr.bottom - h) / 2;
+        let class_wide: Vec<u16> = UPDATE_DLG_CLASS.encode_utf16().chain(Some(0)).collect();
+        if let Ok(mut g) = UPDATE_DLG_SIG.lock() {
+            g.clear();
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
+            PCWSTR(class_wide.as_ptr()),
+            pcwstr("发现新版本"),
+            style,
+            x,
+            y,
+            w,
+            h,
+            owner,
+            None,
+            instance,
+            Some(state as *const AppState as *const c_void),
+        )
+        .unwrap_or_default();
+        if hwnd.is_invalid() {
+            return;
+        }
+        UPDATE_DLG_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        // 标题栏配色与设置窗保持一致
+        let dark: BOOL = BOOL(0);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20),
+            &dark as *const BOOL as *const c_void,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let caption = set_side_bg().0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(35),
+            &caption as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let caption_text = set_text().0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(36),
+            &caption_text as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let border = set_line().0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(34),
+            &border as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = SetForegroundWindow(hwnd);
+        sync_update_dialog(hwnd);
+    }
+}
+
+/// 按下载状态同步弹窗按钮文字 / 可用态与底部提示（只在状态变化时更新控件）。
+fn sync_update_dialog(hwnd: HWND) {
+    let dl = crate::update::download_state();
+    let sig = format!("{dl:?}");
+    let changed = match UPDATE_DLG_SIG.lock() {
+        Ok(mut g) => {
+            if *g == sig {
+                false
+            } else {
+                *g = sig;
+                true
+            }
+        }
+        Err(_) => true,
+    };
+    if !changed {
+        return;
+    }
+    unsafe {
+        if let Ok(btn) = GetDlgItem(hwnd, IDC_UPD_DOWNLOAD as i32) {
+            let (label, enabled) = match &dl {
+                crate::update::DownloadState::Idle => ("立即下载", true),
+                crate::update::DownloadState::Downloading => ("正在下载…", false),
+                crate::update::DownloadState::Done(_) => ("立即安装", true),
+                crate::update::DownloadState::Failed(_) => ("重试下载", true),
+            };
+            set_window_text(btn, label);
+            let _ = EnableWindow(btn, enabled);
+            let _ = InvalidateRect(btn, None, TRUE);
+        }
+        let status_rc = RECT {
+            left: 24,
+            top: 302,
+            right: 456,
+            bottom: 324,
+        };
+        let _ = InvalidateRect(hwnd, Some(&status_rc), FALSE);
+    }
+}
+
+unsafe extern "system" fn update_dlg_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam.0 as *const CREATESTRUCTW);
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AppState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    update_dlg_impl(&*ptr, hwnd, msg, wparam, lparam)
+}
+
+unsafe fn update_dlg_impl(
+    state: &AppState,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CREATE => {
+            let Some(rel) = crate::update::available() else {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            };
+            let instance = GetModuleHandleW(None).unwrap_or_default();
+            let mk = |class: &str,
+                      text: &str,
+                      style: WINDOW_STYLE,
+                      x: i32,
+                      y: i32,
+                      w: i32,
+                      h: i32,
+                      id: usize|
+             -> HWND {
+                let hw = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    pcwstr(class),
+                    pcwstr(text),
+                    WS_CHILD | WS_VISIBLE | style,
+                    x,
+                    y,
+                    w,
+                    h,
+                    hwnd,
+                    HMENU(id as *mut c_void),
+                    instance,
+                    None,
+                )
+                .unwrap_or_default();
+                child_font(hw, state.settings_font);
+                hw
+            };
+            // 更新日志：只读多行 EDIT，超出可滚动
+            let notes_style =
+                WINDOW_STYLE(ES_MULTILINE as u32 | ES_READONLY as u32 | ES_AUTOVSCROLL as u32)
+                    | WS_VSCROLL;
+            let edit = mk("EDIT", "", notes_style, 36, 116, 408, 166, IDC_UPD_NOTES);
+            if !edit.is_invalid() {
+                let notes = crate::update::changelog_text(&rel.notes);
+                set_window_text(edit, &notes);
+            }
+            let download = mk(
+                "BUTTON",
+                "立即下载",
+                WINDOW_STYLE(BS_OWNERDRAW as u32),
+                340,
+                330,
+                116,
+                36,
+                IDC_UPD_DOWNLOAD,
+            );
+            subclass_slider(download, rounded_btn_proc);
+            let later = mk(
+                "BUTTON",
+                "稍后",
+                WINDOW_STYLE(BS_OWNERDRAW as u32),
+                242,
+                330,
+                88,
+                36,
+                IDC_UPD_LATER,
+            );
+            subclass_slider(later, rounded_btn_proc);
+            sync_update_dialog(hwnd);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let _ = FillRect(hdc, &rc, cached_brush("set_card", set_card_bg()));
+            if let Some(rel) = crate::update::available() {
+                let draw = |text: &str, font: HFONT, color: COLORREF, mut r: RECT, flags: u32| {
+                    if !font.is_invalid() {
+                        let _ = SelectObject(hdc, HGDIOBJ(font.0));
+                    }
+                    let _ = SetBkMode(hdc, TRANSPARENT);
+                    let _ = SetTextColor(hdc, color);
+                    let mut buf: Vec<u16> = text.encode_utf16().collect();
+                    let _ = DrawTextW(hdc, &mut buf, &mut r, DRAW_TEXT_FORMAT(flags));
+                };
+                // 标题：发现新版本 vX
+                draw(
+                    &format!("发现新版本 v{}", rel.version),
+                    state.page_title_font,
+                    set_text(),
+                    RECT {
+                        left: 24,
+                        top: 18,
+                        right: 456,
+                        bottom: 48,
+                    },
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
+                );
+                // 当前版本
+                draw(
+                    &format!("当前版本 v{}", env!("CARGO_PKG_VERSION")),
+                    state.settings_font,
+                    set_hint(),
+                    RECT {
+                        left: 24,
+                        top: 50,
+                        right: 456,
+                        bottom: 70,
+                    },
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
+                );
+                // 小标签：更新日志
+                draw(
+                    "更新日志",
+                    state.label_font,
+                    set_hint(),
+                    RECT {
+                        left: 24,
+                        top: 80,
+                        right: 456,
+                        bottom: 98,
+                    },
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
+                );
+                // 更新日志卡片底与描边（只读 EDIT 位于其内）
+                let card = RECT {
+                    left: 24,
+                    top: 104,
+                    right: 456,
+                    bottom: 294,
+                };
+                let old_brush = SelectObject(
+                    hdc,
+                    HGDIOBJ(cached_brush("upd_notes_bg", settings_rgb(0xFA, 0xFB, 0xFC)).0),
+                );
+                let pen = CreatePen(PS_SOLID, 1, set_line());
+                let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+                let _ = RoundRect(hdc, card.left, card.top, card.right, card.bottom, 16, 16);
+                let _ = SelectObject(hdc, old_brush);
+                let _ = SelectObject(hdc, old_pen);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+                // 底部状态提示
+                let (status, color) = match crate::update::download_state() {
+                    crate::update::DownloadState::Idle => {
+                        ("下载完成后将自动启动安装程序".to_string(), set_hint())
+                    }
+                    crate::update::DownloadState::Downloading => {
+                        ("正在下载安装包，完成后自动安装…".to_string(), set_hint())
+                    }
+                    crate::update::DownloadState::Done(_) => {
+                        ("下载完成，正在启动安装程序…".to_string(), set_ok())
+                    }
+                    crate::update::DownloadState::Failed(e) => {
+                        (format!("下载失败：{e}"), settings_rgb(0xC0, 0x39, 0x39))
+                    }
+                };
+                draw(
+                    &status,
+                    state.settings_font,
+                    color,
+                    RECT {
+                        left: 24,
+                        top: 302,
+                        right: 456,
+                        bottom: 324,
+                    },
+                    DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0 | DT_NOPREFIX.0,
+                );
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const SettingsDrawItem);
+            let id = dis.ctl_id as usize;
+            let rc = dis.rc_item;
+            let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
+            let disabled = (dis._item_state & 0x0004) != 0;
+            let hot = HOT_BTN.load(Ordering::Relaxed) == id;
+            let down = (dis._item_state & 0x0001) != 0;
+            let mut buf = [0u16; 32];
+            let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+            let mut text: Vec<u16> = buf[..n].to_vec();
+            let fmt =
+                DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+            if id == IDC_UPD_DOWNLOAD {
+                // 主操作：实心主题色；下载中 / 已下载禁用为浅灰
+                let (fill_key, fill_rgb) = if disabled {
+                    ("set_btn_dis", settings_rgb(246, 248, 247))
+                } else {
+                    settings_btn_fill(true, hot, down)
+                };
+                let old_brush = SelectObject(dis.hdc, HGDIOBJ(cached_brush(fill_key, fill_rgb).0));
+                let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
+                let _ = RoundRect(dis.hdc, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
+                let _ = SelectObject(dis.hdc, old_brush);
+                let _ = SelectObject(dis.hdc, old_pen);
+                if !state.strong_font.is_invalid() {
+                    let _ = SelectObject(dis.hdc, HGDIOBJ(state.strong_font.0));
+                }
+                let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                let _ = SetTextColor(
+                    dis.hdc,
+                    if disabled {
+                        set_hint()
+                    } else {
+                        settings_rgb(255, 255, 255)
+                    },
+                );
+                let mut trc = rc;
+                let _ = DrawTextW(dis.hdc, &mut text, &mut trc, fmt);
+            } else {
+                // 次操作：白底 + 细描边，悬停浅灰
+                let (fill_key, fill_rgb) = if down {
+                    ("set_btn2_down", settings_rgb(226, 229, 234))
+                } else if hot {
+                    ("set_hover_soft", set_hover_soft())
+                } else {
+                    ("set_card", set_card_bg())
+                };
+                let old_brush = SelectObject(dis.hdc, HGDIOBJ(cached_brush(fill_key, fill_rgb).0));
+                let pen = CreatePen(PS_SOLID, 1, set_btn_line());
+                let old_pen = SelectObject(dis.hdc, HGDIOBJ(pen.0));
+                let _ = RoundRect(dis.hdc, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
+                let _ = SelectObject(dis.hdc, old_brush);
+                let _ = SelectObject(dis.hdc, old_pen);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+                if !state.settings_font.is_invalid() {
+                    let _ = SelectObject(dis.hdc, HGDIOBJ(state.settings_font.0));
+                }
+                let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                let _ = SetTextColor(dis.hdc, set_text2());
+                let mut trc = rc;
+                let _ = DrawTextW(dis.hdc, &mut text, &mut trc, fmt);
+            }
+            LRESULT(1)
+        }
+        WM_CTLCOLORSTATIC => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            let ctl = HWND(lparam.0 as *mut c_void);
+            if GetDlgItem(hwnd, IDC_UPD_NOTES as i32).ok() == Some(ctl) {
+                let bg = settings_rgb(0xFA, 0xFB, 0xFC);
+                let _ = SetBkColor(hdc, bg);
+                let _ = SetTextColor(hdc, set_text());
+                return LRESULT(cached_brush("upd_notes_bg", bg).0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            let id = (wparam.0 as u32) & 0xFFFF;
+            let code = ((wparam.0 as u32) >> 16) & 0xFFFF;
+            if code == BN_CLICKED_CODE {
+                if id as usize == IDC_UPD_DOWNLOAD {
+                    match crate::update::download_state() {
+                        crate::update::DownloadState::Downloading => {}
+                        crate::update::DownloadState::Done(path) => {
+                            launch_downloaded_installer(hwnd, &path);
+                        }
+                        _ => crate::update::start_download(),
+                    }
+                    sync_update_dialog(hwnd);
+                } else if id as usize == IDC_UPD_LATER {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            if UPDATE_DLG_HWND.load(Ordering::SeqCst) == hwnd.0 as isize {
+                UPDATE_DLG_HWND.store(0, Ordering::SeqCst);
+                if let Ok(mut g) = UPDATE_DLG_SIG.lock() {
+                    g.clear();
+                }
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -1549,6 +2111,12 @@ const WM_APP_TRAY: u32 = WM_APP + 2;
 /// 面板展开期间，鼠标在面板外按下（由低级鼠标钩子投递）。
 /// 注意避开已在用的 WM_APP+1（数据）、+2（托盘回调）、+3（面板就绪）。
 const WM_APP_CLICK_OUTSIDE: u32 = WM_APP + 4;
+/// 网关会话失效/被清除：由 UI 线程清理旧 JSON 字段并提示重新登录。
+pub(crate) const WM_APP_GATEWAY_CRED: u32 = WM_APP + 5;
+/// 飞牛账号专用登录窗口完成（成功/取消/失败），UI 线程取结果并更新连接。
+pub(crate) const WM_APP_FNOS_LOGIN: u32 = WM_APP + 6;
+/// 启动时后台校验已保存网关会话的结果（1 有效 / 2 失效 / 0 暂时无法验证）。
+const WM_APP_ACCOUNT_CHECK: u32 = WM_APP + 7;
 /// 展开期间安装的全局低级鼠标钩子句柄；0 表示未安装
 static MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
 /// 主窗口句柄：钩子回调在消息泵上下文里执行，投递消息时也要能拿到它
@@ -1805,6 +2373,195 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .is_some_and(|r| cursor_over_window(r.hwnd));
                 if !over_own {
                     collapse(state);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_GATEWAY_CRED => {
+            if let Some((target, _fnos, _cookie)) = crate::config::take_gateway_cred() {
+                let matched = state.config.nas.addr() == target.trim().trim_end_matches('/');
+                dbg_log(&format!(
+                    "gateway session invalidated target_matched={matched}"
+                ));
+                if matched {
+                    let _ = crate::secure_store::clear_for(&target);
+                    state.config.nas.gateway_cookie.clear();
+                    state.config.nas.gateway_token.clear();
+                    if let Err(e) = crate::config::save(&state.config) {
+                        eprintln!("[App] 清除失效网关凭据失败：{e}");
+                    }
+                    state.account_status = AccountStatus::Expired;
+                    state.account_note = None;
+                    // 会话过期/被撤销：只更新状态，不自动弹出设置窗（授权由用户手动触发）
+                    if !state.settings_hwnd.0.is_null() {
+                        let settings = state.settings_hwnd;
+                        settings_update_account_status(settings, state);
+                        settings_update_conn_status(settings, state);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_ACCOUNT_CHECK => {
+            let res = ACCOUNT_CHECK_RESULT.lock().ok().and_then(|mut g| g.take());
+            if let Some((target, cookie_hash, code)) = res {
+                let matched = state.config.nas.addr() == target.trim().trim_end_matches('/');
+                if matched {
+                    let current = crate::secure_store::load_for(&target);
+                    let same_hash = current
+                        .as_deref()
+                        .map(|c| {
+                            let mut s = crate::sha256::Sha256::new();
+                            s.update(c.as_bytes());
+                            s.finish_hex() == cookie_hash
+                        })
+                        .unwrap_or(false);
+                    match code {
+                        1 => {
+                            if same_hash {
+                                state.account_status = AccountStatus::LoggedIn;
+                                state.account_note = None;
+                            } else if state.account_status == AccountStatus::Checking
+                                && current.is_none()
+                            {
+                                state.account_status = AccountStatus::LoggedOut;
+                            }
+                        }
+                        2 => {
+                            if same_hash {
+                                let _ = crate::secure_store::clear_for(&target);
+                                state.config.nas.gateway_cookie.clear();
+                                state.config.nas.gateway_token.clear();
+                                if let Err(e) = crate::config::save(&state.config) {
+                                    eprintln!("[App] 清除失效网关凭据失败：{e}");
+                                }
+                                state.account_status = AccountStatus::Expired;
+                                state.account_note = None;
+                                // 确保数据源不再用旧会话连接
+                                let _ = state.cmd_tx.send(SourceCmd::SetTarget(
+                                    state.config.nas.addr(),
+                                    state.config.nas.token.clone(),
+                                    String::new(),
+                                    String::new(),
+                                ));
+                                // 启动校验发现会话失效：只标记为已过期，不自动弹出设置窗
+                            }
+                        }
+                        _ => {
+                            if state.account_status == AccountStatus::Checking {
+                                state.account_status = AccountStatus::Unverified;
+                            }
+                        }
+                    }
+                    if !state.settings_hwnd.0.is_null() {
+                        let settings = state.settings_hwnd;
+                        settings_update_account_status(settings, state);
+                        settings_update_conn_status(settings, state);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_FNOS_LOGIN => {
+            if let Some(outcome) = crate::gateway_login::take_result() {
+                let settings = state.settings_hwnd;
+                match outcome {
+                    crate::gateway_login::LoginOutcome::Success {
+                        target,
+                        cookie_name,
+                    } => {
+                        let target_norm = target.trim().trim_end_matches('/').to_string();
+                        let matched = state.config.nas.addr() == target_norm;
+                        dbg_log(&format!(
+                            "fnos login done cookie_name={cookie_name} target_matched={matched}"
+                        ));
+                        state.account_note = None;
+                        let mut applied = false;
+                        if !settings.0.is_null() {
+                            let addr_text = get_dlg_text(settings, IDC_ADDR_EDIT as i32);
+                            let token_text = get_dlg_text(settings, IDC_TOKEN_EDIT as i32);
+                            let mut probe = state.config.nas.clone();
+                            if probe.set_addr(&addr_text) && probe.addr() == target_norm {
+                                let _ = settings_apply_and_reconnect(
+                                    state,
+                                    settings,
+                                    &addr_text,
+                                    &token_text,
+                                );
+                                applied = true;
+                            }
+                        } else if matched {
+                            state.config.nas.gateway_cookie.clear();
+                            state.config.nas.gateway_token.clear();
+                            if let Err(e) = crate::config::save(&state.config) {
+                                eprintln!("[App] 保存配置失败：{e}");
+                            }
+                            let cookie = crate::secure_store::load_for(&state.config.nas.addr())
+                                .unwrap_or_default();
+                            let _ = state.cmd_tx.send(SourceCmd::SetTarget(
+                                state.config.nas.addr(),
+                                state.config.nas.token.clone(),
+                                cookie,
+                                String::new(),
+                            ));
+                            applied = true;
+                        }
+                        if applied {
+                            state.conn_test_status = None;
+                            state.account_status = AccountStatus::LoggedIn;
+                            state.account_note = None;
+                        } else {
+                            state.account_status = AccountStatus::LoggedOut;
+                            state.account_note = Some(
+                                "NAS 账号授权成功，但当前 FN ID 与授权地址不一致，请重新授权"
+                                    .to_string(),
+                            );
+                        }
+                        if !settings.0.is_null() {
+                            set_dlg_text(settings, IDC_TEST_RESULT as i32, "");
+                            settings_update_account_status(settings, state);
+                            settings_update_conn_status(settings, state);
+                        }
+                    }
+                    crate::gateway_login::LoginOutcome::Cancelled(msg) => {
+                        dbg_log(&format!("fnos login cancelled: {msg}"));
+                        let still_logged = state.account_prev == AccountStatus::LoggedIn
+                            && crate::secure_store::load_for(&state.config.nas.addr()).is_some();
+                        state.account_status = if still_logged {
+                            AccountStatus::LoggedIn
+                        } else {
+                            AccountStatus::LoggedOut
+                        };
+                        state.account_note = Some(if still_logged {
+                            "已取消重新授权，当前授权仍有效".to_string()
+                        } else {
+                            "已取消 NAS 账号授权".to_string()
+                        });
+                        if !settings.0.is_null() {
+                            settings_update_account_status(settings, state);
+                            settings_update_conn_status(settings, state);
+                        }
+                    }
+                    crate::gateway_login::LoginOutcome::Failed(msg) => {
+                        dbg_log(&format!("fnos login failed: {msg}"));
+                        let still_logged = state.account_prev == AccountStatus::LoggedIn
+                            && crate::secure_store::load_for(&state.config.nas.addr()).is_some();
+                        state.account_status = if still_logged {
+                            AccountStatus::LoggedIn
+                        } else {
+                            AccountStatus::LoggedOut
+                        };
+                        // 失败原因（如「配对令牌错误或与当前 NAS 不匹配」）直接展示给用户，便于自助排查
+                        state.account_note = Some(if still_logged {
+                            "重新授权未完成，当前授权仍有效".to_string()
+                        } else {
+                            msg
+                        });
+                        if !settings.0.is_null() {
+                            settings_update_account_status(settings, state);
+                            settings_update_conn_status(settings, state);
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -3361,10 +4118,21 @@ const IDC_CONN_LBL_TOKEN: usize = 211;
 const IDC_CONN_LBL_UI: usize = 214;
 /// 服务器卡片右上角的连接状态（已连接 / 连接中 …）
 const IDC_CONN_STATUS: usize = 215;
-/// 「地址」下方的 (host:port) 小字
-const IDC_CONN_LBL_ADDR_HINT: usize = 216;
 /// 令牌输入框的显示 / 隐藏按钮
 const IDC_TOKEN_EYE: usize = 272;
+/// NAS 账号授权：授权 / 重新授权 / 取消授权
+const IDC_FNOS_LOGIN: usize = 273;
+const IDC_FNOS_LOGOUT: usize = 274;
+const IDC_FNOS_REAUTH: usize = 279;
+/// 连接页「NAS 账号授权」卡片：标题 / 标题旁 ⓘ / 底部提示 / 状态徽标 / 中部提示 / 身份块
+const IDC_SEC_FNOS: usize = 218;
+/// 标题旁的 ⓘ：悬停显示「用于核桃胶囊通过 FN Connect 建立外网连接」（沿用旧说明控件 ID）
+const IDC_FNOS_INFO: usize = 219;
+const IDC_FNOS_DESC2: usize = 220;
+const IDC_FNOS_STATUS: usize = 277;
+const IDC_FNOS_DETAIL: usize = 278;
+/// 已授权时居中的「飞牛圆形标识 + NAS 设备名」（高位 ID，避开 200–322）
+const IDC_FNOS_IDENTITY: usize = 0x9303;
 /// 编辑框密码字符（windows crate 未导出时自己给值）
 const EM_SETPASSWORDCHAR_MSG: u32 = 0x00CC;
 const EM_GETPASSWORDCHAR_MSG: u32 = 0x00D2;
@@ -3420,8 +4188,16 @@ const IDC_ABOUT_BLOG: usize = 285;
 const IDC_ABOUT_SITE_LINK: usize = 0x9302;
 /// 关于页问题反馈 QQ 群
 const IDC_ABOUT_QQ: usize = 286;
-/// 关于页：更新状态（可点击：有新版本时打开下载页，失败时重试）
+/// 关于页：更新状态（可点击：有新版本时弹出更新弹窗，失败时重试）
 const IDC_ABOUT_UPDATE: usize = 287;
+/// 更新弹窗：立即下载 / 稍后 / 更新日志（只读多行 EDIT）
+const IDC_UPD_DOWNLOAD: usize = 0x9310;
+const IDC_UPD_LATER: usize = 0x9311;
+const IDC_UPD_NOTES: usize = 0x9312;
+/// 更新弹窗窗口类与客户区尺寸
+const UPDATE_DLG_CLASS: &str = "HeTaoCapsuleUpdateDlg";
+const UPDATE_DLG_W: i32 = 480;
+const UPDATE_DLG_H: i32 = 392;
 /// 关于页信息卡片的小标题
 const IDC_ABOUT_LBL_UPDATE: usize = 314;
 const IDC_ABOUT_LBL_POSITION: usize = 315;
@@ -3448,9 +4224,14 @@ const IDT_SETTINGS_STATUS: usize = 0x4A14;
 const IDT_ABOUT_COPIED: usize = 0x4A15;
 /// 「已复制」气泡停留时长
 const ABOUT_COPIED_MS: u32 = 1600;
-/// 「测试连接」后台线程完成后通知设置窗（wparam 1=成功 0=失败）
+/// 「测试连接」后台线程完成后通知设置窗（wparam 1=成功 0=失败 2=认证失败）
 /// 设置窗自定义消息已占用 0x0400+1..+8，这里顺延到 +9
 const WM_SETTINGS_TEST_DONE: u32 = 0x0400 + 9;
+/// 浏览器确权成功后设置窗要执行的动作
+const FNOS_PURPOSE_TEST: u8 = 1;
+const FNOS_PURPOSE_SAVE: u8 = 2;
+/// 浏览器确权后台线程的失败原因，随 WM_SETTINGS_TEST_DONE 一起交回设置窗
+static BRIDGE_TEST_MSG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// 小屏显示项目开关（独立于胶囊面板的卡片开关，写在 config.screen 里）
 const IDC_SCREEN_ITEM_BASE: usize = 250;
 const SCREEN_ITEM_COUNT: usize = 5;
@@ -3530,11 +4311,24 @@ fn set_btn_primary_line() -> COLORREF {
     settings_rgb(0xD3, 0xE6, 0xE2)
 }
 
+/// 连接页「NAS 账号授权」卡片外框与左右内边距（控件布局与卡片边框共用同一组常量）。
+const FNOS_CARD_X: i32 = 200;
+const FNOS_CARD_Y: i32 = 230;
+const FNOS_CARD_W: i32 = 552;
+const FNOS_CARD_H: i32 = 170;
+const FNOS_CARD_PAD: i32 = 16;
+/// 卡片内部内容宽（左内边距到右内边距）。
+const FNOS_CARD_INNER_W: i32 = FNOS_CARD_W - FNOS_CARD_PAD * 2;
+
 /// 每页卡片外框（x, y, w, h）：白底 + 1px 边框 + 12px 圆角。
 fn settings_page_cards(page: usize) -> &'static [(i32, i32, i32, i32)] {
     match page {
-        // 连接：服务器 / 界面
-        0 => &[(200, 72, 552, 152), (200, 230, 552, 168)],
+        // 连接：服务器 / NAS 账号授权 / 界面
+        0 => &[
+            (200, 72, 552, 152),
+            (FNOS_CARD_X, FNOS_CARD_Y, FNOS_CARD_W, FNOS_CARD_H),
+            (200, 406, 552, 168),
+        ],
         // 胶囊：显示卡片 / 外观 / 行为
         1 => &[
             (200, 72, 552, 169),
@@ -3617,10 +4411,26 @@ const IDC_PAGE_TITLE: usize = 290;
 const IDC_PAGE_RESET: usize = 291;
 /// 页头下方的 1px 分隔线
 const IDC_HEAD_SEP: usize = 297;
-/// 说明提示：6 个ⓘ图标 + 1 个气泡（悬停显示）
+/// 说明提示：7 个ⓘ图标 + 1 个气泡（悬停显示）
 const IDC_HINT_ICON_BASE: usize = 298;
-const HINT_COUNT: usize = 6;
+const HINT_COUNT: usize = 7;
 const IDC_TOOLTIP: usize = 313;
+/// 所有说明图标控件 ID：前 6 个连续排在 IDC_HINT_ICON_BASE 之后，
+/// 第 7 个是 NAS 账号授权卡片标题旁的 ⓘ（IDC_FNOS_INFO）。
+const HINT_ICON_IDS: [usize; HINT_COUNT] = [
+    IDC_HINT_ICON_BASE,
+    IDC_HINT_ICON_BASE + 1,
+    IDC_HINT_ICON_BASE + 2,
+    IDC_HINT_ICON_BASE + 3,
+    IDC_HINT_ICON_BASE + 4,
+    IDC_HINT_ICON_BASE + 5,
+    IDC_FNOS_INFO,
+];
+
+/// 说明图标控件 ID → HINT_TEXTS 下标（不是说明图标返回 None）。
+fn hint_index(icon_id: usize) -> Option<usize> {
+    HINT_ICON_IDS.iter().position(|&id| id == icon_id)
+}
 /// 小屏主题页左上角的小标题
 const IDC_SCREEN_LBL_COLOR: usize = 304;
 /// 小屏页「亮度」标题
@@ -3642,6 +4452,7 @@ const HINT_TEXTS: [&str; HINT_COUNT] = [
     "选好后点“确定”保存，小屏下一帧生效。白色双显 / 黑色双显会同时显示 NAS 与电脑本机的信息",
     "配对令牌在 NAS 管理页可以查看和复制，粘贴到这里后点「测试连接」验证",
     "选「NAS 端」后本机不再占用屏幕（设备需插在 NAS 上）",
+    "用于核桃胶囊通过 FN Connect 建立外网连接",
 ];
 /// 胶囊页新增的两个分组小标题
 const IDC_CAP_LBL_LOOK: usize = 112;
@@ -3658,17 +4469,25 @@ const STM_SETIMAGE_MSG: u32 = 0x0172;
 const IMAGE_ICON_TYPE: usize = 1;
 
 /// 各标签页包含的控件 ID（切页时按这份清单统一 ShowWindow）
-const PAGE_CONN_IDS: [usize; 16] = [
+const PAGE_CONN_IDS: [usize; 24] = [
     IDC_SEC_CONN,
     IDC_CONN_STATUS,
     IDC_CONN_LBL_ADDR,
-    IDC_CONN_LBL_ADDR_HINT,
     IDC_ADDR_EDIT,
     IDC_CONN_LBL_TOKEN,
     IDC_TOKEN_EDIT,
     IDC_TOKEN_EYE,
     IDC_TEST_BUTTON,
     IDC_TEST_RESULT,
+    IDC_SEC_FNOS,
+    IDC_FNOS_INFO,
+    IDC_FNOS_IDENTITY,
+    IDC_FNOS_DESC2,
+    IDC_FNOS_STATUS,
+    IDC_FNOS_DETAIL,
+    IDC_FNOS_LOGIN,
+    IDC_FNOS_REAUTH,
+    IDC_FNOS_LOGOUT,
     IDC_SCREEN_MODE_BASE,
     IDC_SCREEN_MODE_BASE + 1,
     IDC_SCREEN_MODE_BASE + 2,
@@ -3871,6 +4690,7 @@ fn open_settings(state: &mut AppState, anchor: SettingsAnchor) {
     state.label_font = create_label_font();
     state.mono_font = create_mono_font();
     state.strong_font = create_scaled_font(-12, 600);
+    state.fnos_name_font = create_scaled_font(-15, 700);
 
     // 按客户区尺寸反推窗口外框（客户区尺寸固定，标题栏/边框由系统加上）
     let mut frame = RECT {
@@ -4016,6 +4836,12 @@ fn open_settings(state: &mut AppState, anchor: SettingsAnchor) {
                 let _ = DeleteObject(HGDIOBJ(state.strong_font.0));
             }
             state.strong_font = HFONT(null_mut());
+        }
+        if !state.fnos_name_font.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(state.fnos_name_font.0));
+            }
+            state.fnos_name_font = HFONT(null_mut());
         }
     }
     state.settings_hwnd = hwnd;
@@ -4396,20 +5222,340 @@ fn settings_update_screen_status(hwnd: HWND, cfg: &crate::config::ScreenConfig) 
     set_dlg_text(hwnd, IDC_SCREEN_STATUS as i32, text);
 }
 
-/// 服务器卡片右上角状态：默认跟随数据源连接状态；刚测过连接时显示测试结果。
-fn settings_update_conn_status(hwnd: HWND, state: &AppState) {
-    let text = if let Some(t) = state.conn_test_status {
-        t
-    } else {
-        match state.shared.read() {
-            Ok(g) => match &g.conn {
-                ConnStatus::Online => "已连接",
-                ConnStatus::Connecting => "连接中",
-                ConnStatus::Reconnect(_) => "重连中",
-                ConnStatus::AuthFailed => "令牌错误",
-            },
-            Err(_) => "连接中",
+/// 启动时用已保存的网关会话做一次真实 `/health` 校验，结果投递回 UI 线程。
+static ACCOUNT_CHECK_RESULT: std::sync::Mutex<Option<(String, String, usize)>> =
+    std::sync::Mutex::new(None);
+
+fn cookie_fingerprint(cookie: &str) -> String {
+    let mut s = crate::sha256::Sha256::new();
+    s.update(cookie.as_bytes());
+    s.finish_hex()
+}
+
+fn spawn_account_check(hwnd: HWND, addr: String, token: String, cookie: String) {
+    let hwnd_isize = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let cookie_hash = cookie_fingerprint(&cookie);
+        // 网络刚切换（如热点 / 局域网切换）时 DNS 可能尚未就绪，短暂重试几次再判定
+        let mut code = 0usize;
+        for attempt in 0..6u32 {
+            match crate::gateway::verify_gateway_cookie(&addr, &token, &cookie) {
+                Ok(true) => {
+                    crate::app::dbg_log("account check: gateway session verified by /health");
+                    code = 1usize;
+                    break;
+                }
+                Ok(false) => {
+                    crate::app::dbg_log("account check: gateway session rejected by /health");
+                    code = 2usize;
+                    break;
+                }
+                Err(e) => {
+                    if attempt + 1 < 6 {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    } else {
+                        crate::app::dbg_log(&format!("account check: unable to verify ({e})"));
+                    }
+                }
+            }
         }
+        if let Ok(mut g) = ACCOUNT_CHECK_RESULT.lock() {
+            *g = Some((addr, cookie_hash, code));
+        }
+        let win = HWND(hwnd_isize as *mut _);
+        unsafe {
+            let _ = PostMessageW(win, WM_APP_ACCOUNT_CHECK, WPARAM(code), LPARAM(0));
+        }
+    });
+}
+
+/// 账号卡片文案：右上角状态徽标 + 卡片中部单行提示（空串表示不显示中部文字）。
+/// 与真实凭据验证结果一一对应，不包含内部技术信息。
+/// 已授权状态不再重复说明「已验证，可用于 FN Connect」——右上角徽标已经表达。
+fn account_status_copy(
+    gateway: bool,
+    kind: crate::gateway::AddrKind,
+    status: AccountStatus,
+) -> (&'static str, &'static str) {
+    if !gateway {
+        use crate::gateway::AddrKind;
+        return match kind {
+            AddrKind::LanIp => ("无需授权", "当前通过局域网内网连接，无需 NAS 账号授权"),
+            AddrKind::PublicIp => ("禁止连接", crate::gateway::PUBLIC_IP_BLOCKED_MSG),
+            AddrKind::Domain => ("无需授权", "当前通过域名直连，无需 NAS 账号授权"),
+        };
+    }
+    match status {
+        AccountStatus::LoggedOut => ("未授权", ""),
+        AccountStatus::Checking => ("正在验证…", ""),
+        AccountStatus::LoggingIn => ("正在授权…", "请在飞牛登录窗口中完成 NAS 账号授权"),
+        AccountStatus::LoggedIn => ("已授权", ""),
+        AccountStatus::Expired => ("授权已失效", ""),
+        AccountStatus::Unverified => ("无法验证", "暂时无法验证授权状态，请检查网络后重试"),
+    }
+}
+
+/// 设置窗「NAS 账号授权」卡片是否按网关模式展示：以输入框里当前地址为准，
+/// 已保存为局域网地址时输入 FN ID 也能出现「授权 NAS 账号」入口。
+fn settings_input_is_gateway(saved: &crate::config::NasConfig, typed: &str) -> bool {
+    let mut probe = saved.clone();
+    if !typed.trim().is_empty() && probe.set_addr(typed) {
+        probe.is_gateway()
+    } else {
+        saved.is_gateway()
+    }
+}
+
+/// 授权卡片上展示的 NAS 设备名：优先 NAS 上报的主机名，未收到快照时回退 FN ID / 地址。
+fn fnos_device_name(state: &AppState) -> String {
+    let snap_host = state
+        .shared
+        .read()
+        .ok()
+        .and_then(|g| g.snap.hostname.clone())
+        .unwrap_or_default();
+    let host = snap_host.trim();
+    if !host.is_empty() {
+        host.to_string()
+    } else {
+        state.config.nas.display_host()
+    }
+}
+
+/// 定时刷新已授权卡片上的 NAS 设备名（快照 hostname 到达后替换回退的 FN ID）。
+fn settings_refresh_fnos_device(hwnd: HWND, state: &AppState) {
+    unsafe {
+        let Ok(ctl) = GetDlgItem(hwnd, IDC_FNOS_IDENTITY as i32) else {
+            return;
+        };
+        if !IsWindowVisible(ctl).as_bool() {
+            return;
+        }
+    }
+    let device = fnos_device_name(state);
+    if get_dlg_text(hwnd, IDC_FNOS_IDENTITY as i32) != device {
+        set_dlg_text(hwnd, IDC_FNOS_IDENTITY as i32, &device);
+        if let Ok(ctl) = unsafe { GetDlgItem(hwnd, IDC_FNOS_IDENTITY as i32) } {
+            unsafe {
+                let _ = InvalidateRect(ctl, None, TRUE);
+            }
+        }
+    }
+}
+
+/// 用指定字体量一段文字的像素宽（无可用字体时返回 0）。
+fn measure_text_w(font: HFONT, text: &str) -> i32 {
+    if font.is_invalid() {
+        return 0;
+    }
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            return 0;
+        }
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+        let _ = SelectObject(hdc, old);
+        let _ = ReleaseDC(None, hdc);
+        size.cx
+    }
+}
+
+/// NAS 账号授权卡片状态与操作：状态以真实验证/连接结果为准，不展示 Cookie / Token / 路径。
+fn settings_update_account_status(hwnd: HWND, state: &AppState) {
+    let typed = get_dlg_text(hwnd, IDC_ADDR_EDIT as i32);
+    let gateway = settings_input_is_gateway(&state.config.nas, &typed);
+    let kind_addr = if typed.trim().is_empty() {
+        state.config.nas.addr()
+    } else {
+        typed.trim().to_string()
+    };
+    let kind = crate::gateway::addr_kind(&kind_addr);
+    let blocked = crate::gateway::is_public_ip_addr(&kind_addr);
+    let (status_text, msg_default) = if blocked {
+        ("禁止连接", crate::gateway::PUBLIC_IP_BLOCKED_MSG)
+    } else {
+        account_status_copy(gateway, kind, state.account_status)
+    };
+    let msg = if blocked {
+        crate::gateway::PUBLIC_IP_BLOCKED_MSG.to_string()
+    } else if gateway {
+        state
+            .account_note
+            .as_deref()
+            .unwrap_or(msg_default)
+            .to_string()
+    } else {
+        msg_default.to_string()
+    };
+    if get_dlg_text(hwnd, IDC_FNOS_STATUS as i32) != status_text {
+        set_dlg_text(hwnd, IDC_FNOS_STATUS as i32, status_text);
+    }
+    let foot = if blocked {
+        "请改用域名地址，通过飞牛统一网关授权连接"
+    } else if gateway {
+        "NAS 账号授权连接，登录会话加密保存在本机"
+    } else {
+        match kind {
+            crate::gateway::AddrKind::LanIp => "局域网连接无需授权，不影响正常使用",
+            crate::gateway::AddrKind::PublicIp => "公网 IP 禁止连接，请改用域名地址",
+            crate::gateway::AddrKind::Domain => "域名连接通过飞牛统一网关授权",
+        }
+    };
+    if get_dlg_text(hwnd, IDC_FNOS_DESC2 as i32) != foot {
+        set_dlg_text(hwnd, IDC_FNOS_DESC2 as i32, foot);
+    }
+    let logged_in = state.account_status == AccountStatus::LoggedIn;
+    let logging_in = state.account_status == AccountStatus::LoggingIn;
+    let expired = state.account_status == AccountStatus::Expired;
+    let reauth_in_progress = logging_in
+        && (state.account_prev == AccountStatus::LoggedIn
+            || state.account_prev == AccountStatus::Expired);
+    let use_reauth = logged_in || expired || reauth_in_progress;
+    // 仅在「连接」标签页显示卡片内动态控件：切到其他标签页（如胶囊）时全部隐藏，避免残影
+    let on_conn = state.settings_tab == 0;
+    let show_login = on_conn && gateway && !blocked && !use_reauth;
+    let show_reauth = on_conn && gateway && !blocked && use_reauth;
+    // 取消授权：已授权或正在授权时出现，点击即取消登录并清除本地授权
+    let show_logout = on_conn && gateway && !blocked && (logged_in || logging_in);
+    let login_enabled = gateway
+        && !blocked
+        && matches!(
+            state.account_status,
+            AccountStatus::LoggedOut | AccountStatus::Unverified
+        );
+    let reauth_enabled = gateway && !blocked && (logged_in || expired);
+    let logout_enabled = show_logout;
+    let login_label = if logging_in && !reauth_in_progress {
+        "授权中…"
+    } else {
+        "授权 NAS 账号"
+    };
+    let reauth_label = if logging_in && reauth_in_progress {
+        "授权中…"
+    } else {
+        "重新授权"
+    };
+
+    // 已授权时中间展示「飞牛圆形标识 + NAS 设备名」；其余状态只显示一行提示（如有）
+    let show_identity = on_conn && gateway && !blocked && logged_in && state.account_note.is_none();
+    // 提示静态文本只在「连接」页显示，切到其他页后后台回调刷新状态也不能把它弹出来
+    let show_msg = fnos_msg_visible(on_conn, show_identity, &msg);
+    if get_dlg_text(hwnd, IDC_FNOS_DETAIL as i32) != msg {
+        set_dlg_text(hwnd, IDC_FNOS_DETAIL as i32, &msg);
+    }
+    if show_identity {
+        let device = fnos_device_name(state);
+        if get_dlg_text(hwnd, IDC_FNOS_IDENTITY as i32) != device {
+            set_dlg_text(hwnd, IDC_FNOS_IDENTITY as i32, &device);
+        }
+    }
+
+    // 按钮横向居中：两个按钮并排（重新授权/授权中… + 取消授权）或单个按钮居中。
+    // 已授权 / 授权中：按钮行在身份块下方；其余状态：单个按钮在卡片中部。
+    let card_center = FNOS_CARD_X + FNOS_CARD_W / 2;
+    let gap = 10;
+    let login_w = 132;
+    let reauth_w = 108;
+    let logout_w = 100;
+    let single_y = if show_msg {
+        FNOS_CARD_Y + 74
+    } else {
+        FNOS_CARD_Y + 64
+    };
+    let pair_y = FNOS_CARD_Y + 97;
+    let pair_reauth_x = card_center - (reauth_w + gap + logout_w) / 2;
+    let pair_login_x = card_center - (login_w + gap + logout_w) / 2;
+    let login_x = if show_logout {
+        pair_login_x
+    } else {
+        card_center - login_w / 2
+    };
+    let reauth_x = if show_logout {
+        pair_reauth_x
+    } else {
+        card_center - reauth_w / 2
+    };
+    let logout_x = if show_login {
+        pair_login_x + login_w + gap
+    } else {
+        pair_reauth_x + reauth_w + gap
+    };
+    let login_y = if show_logout { pair_y } else { single_y };
+    let reauth_y = if show_logout { pair_y } else { single_y };
+    unsafe {
+        let identity_hwnd = GetDlgItem(hwnd, IDC_FNOS_IDENTITY as i32);
+        if let Ok(ctl) = identity_hwnd {
+            let _ = ShowWindow(ctl, if show_identity { SW_SHOW } else { SW_HIDE });
+            let _ = InvalidateRect(ctl, None, TRUE);
+        }
+        if let Ok(ctl) = GetDlgItem(hwnd, IDC_FNOS_DETAIL as i32) {
+            let _ = ShowWindow(ctl, if show_msg { SW_SHOW } else { SW_HIDE });
+            let _ = InvalidateRect(ctl, None, TRUE);
+        }
+        if let Ok(btn) = GetDlgItem(hwnd, IDC_FNOS_LOGIN as i32) {
+            let _ = ShowWindow(btn, if show_login { SW_SHOW } else { SW_HIDE });
+            let _ = SetWindowPos(
+                btn,
+                None,
+                login_x,
+                login_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if get_dlg_text(hwnd, IDC_FNOS_LOGIN as i32) != login_label {
+                let wide: Vec<u16> = login_label.encode_utf16().chain(Some(0)).collect();
+                let _ = SetWindowTextW(btn, PCWSTR(wide.as_ptr()));
+            }
+            let _ = EnableWindow(btn, login_enabled);
+            let _ = InvalidateRect(btn, None, TRUE);
+        }
+        if let Ok(btn) = GetDlgItem(hwnd, IDC_FNOS_REAUTH as i32) {
+            let _ = ShowWindow(btn, if show_reauth { SW_SHOW } else { SW_HIDE });
+            let _ = SetWindowPos(
+                btn,
+                None,
+                reauth_x,
+                reauth_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if get_dlg_text(hwnd, IDC_FNOS_REAUTH as i32) != reauth_label {
+                let wide: Vec<u16> = reauth_label.encode_utf16().chain(Some(0)).collect();
+                let _ = SetWindowTextW(btn, PCWSTR(wide.as_ptr()));
+            }
+            let _ = EnableWindow(btn, reauth_enabled);
+            let _ = InvalidateRect(btn, None, TRUE);
+        }
+        if let Ok(btn) = GetDlgItem(hwnd, IDC_FNOS_LOGOUT as i32) {
+            let _ = ShowWindow(btn, if show_logout { SW_SHOW } else { SW_HIDE });
+            let _ = SetWindowPos(
+                btn,
+                None,
+                logout_x,
+                pair_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = EnableWindow(btn, logout_enabled);
+            let _ = InvalidateRect(btn, None, TRUE);
+        }
+        if let Ok(ctl) = GetDlgItem(hwnd, IDC_FNOS_STATUS as i32) {
+            let _ = InvalidateRect(ctl, None, TRUE);
+        }
+    }
+}
+
+/// 服务器卡片右上角状态：与桌面胶囊共用同一套权威五态文案。
+fn settings_update_conn_status(hwnd: HWND, state: &AppState) {
+    let text = match state.shared.read() {
+        Ok(g) => g.conn.display_text(),
+        Err(_) => ConnStatus::Connecting.display_text(),
     };
     // 每秒一次：文字没变就别再触发重绘
     if get_dlg_text(hwnd, IDC_CONN_STATUS as i32) == text {
@@ -4428,12 +5574,15 @@ fn old_wndprocs() -> &'static std::sync::Mutex<std::collections::HashMap<isize, 
 /// 当前鼠标悬停的按钮 ID（0 = 没有），同一时刻只会有一个。
 static HOT_BTN: AtomicUsize = AtomicUsize::new(0);
 
-/// 所有圆角自绘按钮：确定 / 取消 / 测试连接 / 令牌显隐 / 小屏开关·重连 / 恢复默认
-const ROUND_BTN_IDS: [usize; 8] = [
+/// 所有圆角自绘按钮：确定 / 取消 / 测试连接 / 令牌显隐 / 飞牛登录·退出 / 小屏开关·重连 / 恢复默认
+const ROUND_BTN_IDS: [usize; 11] = [
     1,
     2,
     IDC_TEST_BUTTON,
     IDC_TOKEN_EYE,
+    IDC_FNOS_LOGIN,
+    IDC_FNOS_REAUTH,
+    IDC_FNOS_LOGOUT,
     IDC_SCREEN_BTN_ON,
     IDC_SCREEN_BTN_OFF,
     IDC_SCREEN_BTN_RE,
@@ -4535,6 +5684,43 @@ fn subclass_round_buttons(hwnd: HWND) {
 /// 连接页输入框：去掉系统边框后补 8px 圆角描边。
 /// 单行 EDIT 默认把文字贴顶；这里收缩客户区，让一行文字在框内垂直居中，
 /// 圆角框与底色改在窗口 DC 上绘制（WM_NCPAINT + 每次 WM_PAINT 补画）。
+/// 地址输入框为空且未聚焦时，在框内自绘占位提示（EDIT 的 cue banner 需要 comctl v6 清单）。
+const ADDR_PLACEHOLDER: &str = "请输入域名或内网 IP";
+
+unsafe fn draw_addr_placeholder(hwnd: HWND) {
+    if GetDlgCtrlID(hwnd) as usize != IDC_ADDR_EDIT {
+        return;
+    }
+    if GetWindowTextLengthW(hwnd) > 0 || GetFocus() == hwnd {
+        return;
+    }
+    let hdc = GetDC(hwnd);
+    if hdc.is_invalid() {
+        return;
+    }
+    let mut rc = RECT::default();
+    if GetClientRect(hwnd, &mut rc).is_ok() && rc.right > rc.left {
+        // 与 EM_SETMARGINS 的 10px 左内边距对齐，视觉上与输入的文字同一起点
+        rc.left += 10;
+        rc.right = (rc.right - 2).max(rc.left);
+        let hfont = SendMessageW(hwnd, WM_GETFONT, WPARAM(0), LPARAM(0));
+        let old = if hfont.0 != 0 {
+            SelectObject(hdc, HGDIOBJ(hfont.0 as *mut c_void))
+        } else {
+            HGDIOBJ(null_mut())
+        };
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, set_hint_light());
+        let mut text: Vec<u16> = ADDR_PLACEHOLDER.encode_utf16().collect();
+        let fmt = DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0);
+        let _ = DrawTextW(hdc, &mut text, &mut rc, fmt);
+        if hfont.0 != 0 {
+            let _ = SelectObject(hdc, old);
+        }
+    }
+    let _ = ReleaseDC(hwnd, hdc);
+}
+
 unsafe extern "system" fn input_edit_proc(
     hwnd: HWND,
     msg: u32,
@@ -4568,11 +5754,25 @@ unsafe extern "system" fn input_edit_proc(
         }
         WM_PAINT => {
             paint_input_frame(hwnd);
+            draw_addr_placeholder(hwnd);
             res
         }
         // 客户区上下留了空白但仍在窗口内：任何位置点击都应落到输入框上
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_SETFOCUS | WM_KILLFOCUS => {
+            // 域名输入失焦自动补全 https://；内网 IP 保持直连写法不补协议
+            if msg == WM_KILLFOCUS && GetDlgCtrlID(hwnd) as usize == IDC_ADDR_EDIT {
+                let len = GetWindowTextLengthW(hwnd) as usize;
+                let mut buf = vec![0u16; len + 1];
+                GetWindowTextW(hwnd, &mut buf);
+                let cur = String::from_utf16_lossy(&buf[..len]);
+                if let Some(done) = crate::gateway::auto_complete_https_input(&cur) {
+                    if done != cur {
+                        let wide: Vec<u16> = done.encode_utf16().chain(Some(0)).collect();
+                        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+                    }
+                }
+            }
             let _ = InvalidateRect(hwnd, None, TRUE);
             res
         }
@@ -4794,6 +5994,136 @@ fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
+/// 飞牛品牌标识矢量路径（官方 fnos-logo.svg，viewBox 74 × 57.8838，仅绝对指令）。
+const FNOS_LOGO_PATH: &str = "M68.7275 2.16504C72.0911 5.31167 74 9.71238 74 14.3184C73.9998 19.3871 69.8901 23.4961 64.8213 23.4961H27.1064C26.228 23.4963 25.5157 24.2084 25.5156 25.0869V48.5352C25.5156 49.5075 26.304 50.2967 27.2764 50.2969H29.6836C30.6561 50.2969 31.4443 49.5077 31.4443 48.5352V44.3516C31.4443 41.8509 33.472 39.8233 35.9727 39.8232H41.6182C42.1587 39.8231 42.5966 39.3853 42.5967 38.8447V34.6328C42.5967 32.1321 44.6243 30.1045 47.125 30.1045H65.0322L64.6982 30.5391C61.2343 35.0485 55.8709 37.6913 50.1846 37.6914V42.8828C50.1846 45.3835 48.1569 47.4111 45.6562 47.4111H39.0322V53.3555C39.0322 55.8562 37.0046 57.8838 34.5039 57.8838H24.9043C21.0519 57.8838 17.9287 54.7606 17.9287 50.9082V25.0869C17.9288 20.0181 22.0377 15.9094 27.1064 15.9092H62.374C65.0661 15.9092 67.5226 13.3802 68.3701 11.2588C70.0255 7.11442 66.4121 0 66.4121 0L68.7275 2.16504ZM7.58691 0.0351562C7.5679 0.0726458 3.97796 7.16054 5.62891 11.2939C6.37691 13.1666 8.36751 15.3548 14.3369 15.8428C12.5236 17.876 11.42 20.5565 11.4199 23.4951V23.5312H9.17773C4.1091 23.531 0.000216688 19.4222 0 14.3535C9.40085e-06 9.7475 1.90882 5.34683 5.27246 2.2002L7.58691 0.0351562Z";
+
+/// 读取一个 SVG 数字（支持小数、正负号与科学计数法），失败返回 None。
+fn parse_svg_number(bytes: &[u8], i: &mut usize) -> Option<f32> {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b',' | b'\t' | b'\n' | b'\r') {
+        *i += 1;
+    }
+    let start = *i;
+    if *i < bytes.len() && matches!(bytes[*i], b'-' | b'+') {
+        *i += 1;
+    }
+    while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+        *i += 1;
+    }
+    if *i < bytes.len() && bytes[*i] == b'.' {
+        *i += 1;
+        while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+            *i += 1;
+        }
+    }
+    if *i < bytes.len() && matches!(bytes[*i], b'e' | b'E') {
+        *i += 1;
+        if *i < bytes.len() && matches!(bytes[*i], b'-' | b'+') {
+            *i += 1;
+        }
+        while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+            *i += 1;
+        }
+    }
+    if *i == start {
+        return None;
+    }
+    std::str::from_utf8(&bytes[start..*i]).ok()?.parse().ok()
+}
+
+/// 下一个非空白字符是否是数字（用于识别命令后的隐式连续坐标）。
+fn peek_svg_number(bytes: &[u8], mut i: usize) -> bool {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i < bytes.len() && (bytes[i].is_ascii_digit() || matches!(bytes[i], b'-' | b'+' | b'.'))
+}
+
+/// 把 SVG 路径（仅绝对指令 M/L/H/V/C/Z）按 scale 缩放并平移到 tiny-skia 路径。
+fn parse_svg_mark_path(d: &str, scale: f32, dx: f32, dy: f32) -> Option<tiny_skia::Path> {
+    let b = d.as_bytes();
+    let mut i = 0usize;
+    let mut pb = tiny_skia::PathBuilder::new();
+    let (mut cx, mut cy, mut sx, mut sy) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let cmd = b[i];
+        i += 1;
+        match cmd {
+            b'M' => {
+                let mut x = parse_svg_number(b, &mut i)?;
+                let mut y = parse_svg_number(b, &mut i)?;
+                pb.move_to(dx + x * scale, dy + y * scale);
+                cx = x;
+                cy = y;
+                sx = x;
+                sy = y;
+                while peek_svg_number(b, i) {
+                    x = parse_svg_number(b, &mut i)?;
+                    y = parse_svg_number(b, &mut i)?;
+                    pb.line_to(dx + x * scale, dy + y * scale);
+                    cx = x;
+                    cy = y;
+                }
+            }
+            b'L' => {
+                while peek_svg_number(b, i) {
+                    let x = parse_svg_number(b, &mut i)?;
+                    let y = parse_svg_number(b, &mut i)?;
+                    pb.line_to(dx + x * scale, dy + y * scale);
+                    cx = x;
+                    cy = y;
+                }
+            }
+            b'H' => {
+                while peek_svg_number(b, i) {
+                    let x = parse_svg_number(b, &mut i)?;
+                    pb.line_to(dx + x * scale, dy + cy * scale);
+                    cx = x;
+                }
+            }
+            b'V' => {
+                while peek_svg_number(b, i) {
+                    let y = parse_svg_number(b, &mut i)?;
+                    pb.line_to(dx + cx * scale, dy + y * scale);
+                    cy = y;
+                }
+            }
+            b'C' => {
+                while peek_svg_number(b, i) {
+                    let x1 = parse_svg_number(b, &mut i)?;
+                    let y1 = parse_svg_number(b, &mut i)?;
+                    let x2 = parse_svg_number(b, &mut i)?;
+                    let y2 = parse_svg_number(b, &mut i)?;
+                    let x = parse_svg_number(b, &mut i)?;
+                    let y = parse_svg_number(b, &mut i)?;
+                    pb.cubic_to(
+                        dx + x1 * scale,
+                        dy + y1 * scale,
+                        dx + x2 * scale,
+                        dy + y2 * scale,
+                        dx + x * scale,
+                        dy + y * scale,
+                    );
+                    cx = x;
+                    cy = y;
+                }
+            }
+            b'Z' | b'z' => {
+                pb.close();
+                cx = sx;
+                cy = sy;
+            }
+            _ => return None,
+        }
+    }
+    pb.finish()
+}
+
 /// 胶囊卡片格左侧的 14px 线性图标（按位图实际尺寸等比缩放，透明底）。
 /// idx：0 CPU / 1 内存 / 2 显卡 / 3 网络 / 4 硬盘读写 / 5 存储状态。
 fn draw_device_icon(pm: &mut tiny_skia::Pixmap, idx: usize) {
@@ -5001,6 +6331,8 @@ const CTL_KIND_MODE: u8 = 36;
 const CTL_KIND_MODE_SKETCH: u8 = 38;
 /// 胶囊卡片格左侧的线性小图标：48 CPU / 49 内存 / 50 显卡 / 51 网络 / 52 硬盘读写 / 53 存储状态
 const CTL_KIND_DEVICE_ICON: u8 = 48;
+/// 飞牛圆形标识（授权卡片已授权态，透明底需 AlphaBlend）
+const CTL_KIND_FNOS_LOGO: u8 = 56;
 
 /// 用 tiny-skia 离屏画一张抗锯齿控件位图（白底不透明，可直接 BitBlt）。
 fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
@@ -5010,6 +6342,7 @@ fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
     // 滑块 / 对勾 / 线性小图标要保留透明背景（AlphaBlend 上屏），其余控件铺白底后直接 BitBlt
     let translucent = kind == CTL_KIND_KNOB
         || kind == CTL_KIND_CHECK
+        || kind == CTL_KIND_FNOS_LOGO
         || (CTL_KIND_DEVICE_ICON..CTL_KIND_DEVICE_ICON + 6).contains(&kind);
     if !translucent {
         pm.fill(tiny_skia::Color::WHITE);
@@ -5271,6 +6604,24 @@ fn render_ctl_pixmap(w: i32, h: i32, kind: u8) -> Option<tiny_skia::Pixmap> {
         }
         k if (CTL_KIND_DEVICE_ICON..CTL_KIND_DEVICE_ICON + 6).contains(&k) => {
             draw_device_icon(&mut pm, (k - CTL_KIND_DEVICE_ICON) as usize);
+        }
+        CTL_KIND_FNOS_LOGO => {
+            // 飞牛标识：品牌蓝圆底 + 白色矢量标（路径取自官方 fnos-logo.svg）
+            let (cx, cy) = (fw / 2.0, fh / 2.0);
+            let r = fw.min(fh) / 2.0;
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.push_circle(cx, cy, r);
+            if let Some(p) = pb.finish() {
+                fill_solid(&mut pm, &p, (0, 102, 255, 255));
+            }
+            let mark_w = fw.min(fh) * 0.56;
+            let scale = mark_w / 74.0;
+            let mark_h = 57.8838 * scale;
+            let dx = cx - mark_w / 2.0;
+            let dy = cy - mark_h / 2.0;
+            if let Some(p) = parse_svg_mark_path(FNOS_LOGO_PATH, scale, dx, dy) {
+                fill_solid(&mut pm, &p, (255, 255, 255, 255));
+            }
         }
         _ => {
             let up = kind == CTL_KIND_CHEVRON + 1;
@@ -6408,23 +7759,29 @@ unsafe fn draw_about_update(hdc: HDC, rc: RECT, text: &str, font: HFONT, small: 
     let _ = SetBkMode(hdc, TRANSPARENT);
     let _ = SetTextColor(hdc, ink);
     let mut buf: Vec<u16> = text.encode_utf16().collect();
+    // 右侧操作文字由更新状态决定；没有操作时不占位，左侧状态文字可用满整行
+    let action_label = crate::update::action_text();
+    let action_w = if action_label.is_empty() { 0 } else { 60 };
     let mut trc = RECT {
         left: rc.left + 20,
         top: rc.top,
-        right: rc.right - 58,
+        right: rc.right - action_w,
         bottom: rc.bottom,
     };
     let fmt = DRAW_TEXT_FORMAT(
         DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_END_ELLIPSIS.0 | DT_NOPREFIX.0,
     );
     let _ = DrawTextW(hdc, &mut buf, &mut trc, fmt);
+    if action_label.is_empty() {
+        return;
+    }
     if !small.is_invalid() {
         let _ = SelectObject(hdc, HGDIOBJ(small.0));
     }
     let _ = SetTextColor(hdc, set_teal());
-    let mut action: Vec<u16> = "检查更新".encode_utf16().collect();
+    let mut action: Vec<u16> = action_label.encode_utf16().collect();
     let mut arc = RECT {
-        left: rc.right - 56,
+        left: rc.right - 58,
         top: rc.top,
         right: rc.right,
         bottom: rc.bottom,
@@ -6720,8 +8077,10 @@ fn settings_refresh_screen_buttons(hwnd: HWND, cfg: &crate::config::ScreenConfig
 /// 切页：只显示 `page` 那一页的控件，其余页整组隐藏。
 /// 覆盖静态标签、编辑框、复选框、单选钮与分隔线（都按 ID 定位）。
 /// 卡片小标题 / 说明行：统一切成 11px 小字（不逐处 WM_SETFONT）。
-const LABEL_FONT_IDS: [usize; 16] = [
+const LABEL_FONT_IDS: [usize; 18] = [
     IDC_SEC_CONN,
+    IDC_SEC_FNOS,
+    IDC_FNOS_DESC2,
     IDC_SEC_CARDS,
     IDC_CONN_LBL_UI,
     IDC_CAP_LBL_LOOK,
@@ -6794,9 +8153,8 @@ const TOOLTIP_W: i32 = 320;
 /// 悬停说明图标：按当前图标下标显示气泡（位置随图标，超出底部则翻到上方）。
 fn settings_show_hint(state: &mut AppState, hwnd: HWND, icon_id: usize) {
     unsafe {
-        let idx = match icon_id.checked_sub(IDC_HINT_ICON_BASE) {
-            Some(i) if i < HINT_COUNT => i,
-            _ => return,
+        let Some(idx) = hint_index(icon_id) else {
+            return;
         };
         let Ok(tip) = GetDlgItem(hwnd, IDC_TOOLTIP as i32) else {
             return;
@@ -6900,11 +8258,11 @@ unsafe extern "system" fn hint_icon_proc(
     CallWindowProcW(prev, hwnd, msg, wparam, lparam)
 }
 
-/// 给 4 个说明图标挂子类过程。
+/// 给全部说明图标挂子类过程。
 fn subclass_hint_icons(hwnd: HWND) {
     unsafe {
-        for i in 0..HINT_COUNT {
-            let Ok(ctl) = GetDlgItem(hwnd, (IDC_HINT_ICON_BASE + i) as i32) else {
+        for &icon_id in HINT_ICON_IDS.iter() {
+            let Ok(ctl) = GetDlgItem(hwnd, icon_id as i32) else {
                 continue;
             };
             if ctl.is_invalid() {
@@ -7506,20 +8864,21 @@ fn settings_wndproc_impl(
                     IDC_SEC_CONN,
                 );
                 // 卡片右上角的连接状态：绿点 + 墨青小字，由 1s 定时器刷新
+                // 宽度按最长文案「NAS 已关闭外网连接」预留（右对齐锚定卡片右缘 736）
                 mk_child(
                     "STATIC",
                     "",
                     WINDOW_STYLE(SS_OWNERDRAW_STYLE),
-                    630,
+                    536,
                     c0 - 3,
-                    106,
+                    200,
                     18,
                     IDC_CONN_STATUS,
                 );
                 let field_x = PAD + 98;
                 mk_child(
                     "STATIC",
-                    "地址",
+                    "FN ID/地址",
                     WINDOW_STYLE(0),
                     PAD,
                     c0 + 25,
@@ -7527,19 +8886,9 @@ fn settings_wndproc_impl(
                     18,
                     IDC_CONN_LBL_ADDR,
                 );
-                mk_child(
-                    "STATIC",
-                    "(host:port)",
-                    WINDOW_STYLE(0),
-                    PAD,
-                    c0 + 42,
-                    86,
-                    14,
-                    IDC_CONN_LBL_ADDR_HINT,
-                );
                 let addr_edit = mk_child(
                     "EDIT",
-                    &state.config.nas.addr(),
+                    &state.config.nas.input_addr(),
                     WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                     field_x,
                     c0 + 22,
@@ -7628,12 +8977,115 @@ fn settings_wndproc_impl(
                     18,
                     IDC_TEST_RESULT,
                 );
+
+                // ---- NAS 账号授权卡片：左上标题+ⓘ、右上状态、中部身份/提示、按钮、底部提示 ----
+                let f0 = c0 + 144; // 230：卡片上沿
+                mk_child(
+                    "STATIC",
+                    "NAS 账号授权",
+                    WINDOW_STYLE(0),
+                    PAD,
+                    f0 + 12,
+                    160,
+                    16,
+                    IDC_SEC_FNOS,
+                );
+                // 标题旁 ⓘ：悬停显示「用于核桃胶囊通过 FN Connect 建立外网连接」
+                let fnos_title_w = measure_text_w(state.label_font, "NAS 账号授权").max(60);
+                mk_child(
+                    "BUTTON",
+                    "",
+                    WINDOW_STYLE(BS_OWNERDRAW as u32),
+                    PAD + fnos_title_w + 5,
+                    f0 + 14,
+                    16,
+                    16,
+                    IDC_FNOS_INFO,
+                );
+                // 右上角状态徽标（与服务器卡片右上角同款）
+                mk_child(
+                    "STATIC",
+                    "",
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    FNOS_CARD_X + FNOS_CARD_W - FNOS_CARD_PAD - 200,
+                    f0 + 10,
+                    200,
+                    20,
+                    IDC_FNOS_STATUS,
+                );
+                // 已授权时中部居中：飞牛圆形标识 + NAS 设备名
+                mk_child(
+                    "STATIC",
+                    "",
+                    WINDOW_STYLE(SS_OWNERDRAW_STYLE),
+                    PAD,
+                    f0 + 36,
+                    FNOS_CARD_INNER_W,
+                    50,
+                    IDC_FNOS_IDENTITY,
+                );
+                // 中部单行提示（未授权 / 授权失效 / 正在授权等状态或失败原因）
+                mk_child(
+                    "STATIC",
+                    "",
+                    WINDOW_STYLE(SS_CENTER_STYLE),
+                    PAD,
+                    f0 + 44,
+                    FNOS_CARD_INNER_W,
+                    20,
+                    IDC_FNOS_DETAIL,
+                );
+                let fnos_center = FNOS_CARD_X + FNOS_CARD_W / 2;
+                mk_child(
+                    "BUTTON",
+                    "授权 NAS 账号",
+                    WINDOW_STYLE(BS_OWNERDRAW as u32),
+                    fnos_center - 132 / 2,
+                    f0 + 64,
+                    132,
+                    34,
+                    IDC_FNOS_LOGIN,
+                );
+                mk_child(
+                    "BUTTON",
+                    "重新授权",
+                    WINDOW_STYLE(BS_OWNERDRAW as u32),
+                    fnos_center - 108 / 2,
+                    f0 + 64,
+                    108,
+                    34,
+                    IDC_FNOS_REAUTH,
+                );
+                mk_child(
+                    "BUTTON",
+                    "取消授权",
+                    WINDOW_STYLE(BS_OWNERDRAW as u32),
+                    fnos_center - 100 / 2,
+                    f0 + 64,
+                    100,
+                    34,
+                    IDC_FNOS_LOGOUT,
+                );
+                // 底部居中提示
+                mk_child(
+                    "STATIC",
+                    "局域网连接无需授权，不影响正常使用",
+                    WINDOW_STYLE(SS_CENTER_STYLE),
+                    PAD,
+                    f0 + 141,
+                    FNOS_CARD_INNER_W,
+                    16,
+                    IDC_FNOS_DESC2,
+                );
+
+                // ---- 界面卡片（整体下移，避免与授权区域挤在一起）----
+                let ui_top = c0 + 320; // 406：卡片上沿
                 mk_child(
                     "STATIC",
                     "界面",
                     WINDOW_STYLE(0),
                     PAD,
-                    c0 + 156,
+                    ui_top + 12,
                     200,
                     16,
                     IDC_CONN_LBL_UI,
@@ -7645,7 +9097,7 @@ fn settings_wndproc_impl(
                         label,
                         WINDOW_STYLE(BS_OWNERDRAW as u32),
                         PAD + i as i32 * 180,
-                        c0 + 178,
+                        ui_top + 34,
                         MODE_CARD_W,
                         MODE_CARD_TOTAL_H,
                         IDC_SCREEN_MODE_BASE + i,
@@ -8541,6 +9993,7 @@ fn settings_wndproc_impl(
                 subclass_inputs(hwnd);
                 // 小屏连接状态：先填一次，再每秒刷新（脚本 2s 一帧心跳）
                 settings_update_screen_status(hwnd, &state.config.screen);
+                settings_update_account_status(hwnd, state);
                 settings_update_conn_status(hwnd, state);
                 let _ = SetTimer(hwnd, IDT_SETTINGS_STATUS, 1000, None);
                 LRESULT(0)
@@ -8549,16 +10002,62 @@ fn settings_wndproc_impl(
             WM_TIMER if wparam.0 == IDT_SETTINGS_STATUS => {
                 settings_update_screen_status(hwnd, &state.config.screen);
                 settings_update_conn_status(hwnd, state);
+                settings_refresh_fnos_device(hwnd, state);
                 refresh_about_update(hwnd);
                 LRESULT(0)
             }
-            // 「测试连接」完成：服务器卡片右上角同步显示测试结果
+            // 「测试连接」/ 浏览器确权完成：服务器卡片右上角同步显示结果
             WM_SETTINGS_TEST_DONE => {
-                state.conn_test_status = Some(if wparam.0 == 1 {
-                    "连接成功"
-                } else {
-                    "连接失败"
-                });
+                let purpose = state.bridge_pending;
+                state.bridge_pending = 0;
+                match wparam.0 {
+                    3 => {
+                        // 飞牛网关登录态过期（典型表现是返回 200 invalid token）：
+                        // 丢弃安全存储里的旧会话，提示用户点击「飞牛账号登录」重新登录。
+                        let _ = crate::secure_store::clear();
+                        state.config.nas.gateway_cookie.clear();
+                        state.config.nas.gateway_token.clear();
+                        let _ = crate::config::save(&state.config);
+                        state.account_status = AccountStatus::Expired;
+                        state.account_note = None;
+                        set_dlg_text(
+                            hwnd,
+                            IDC_TEST_RESULT as i32,
+                            "NAS 账号授权已过期，请点击「重新授权」",
+                        );
+                    }
+                    1 => {
+                        if purpose == FNOS_PURPOSE_SAVE {
+                            let addr_text = get_dlg_text(hwnd, IDC_ADDR_EDIT as i32);
+                            let token_text = get_dlg_text(hwnd, IDC_TOKEN_EDIT as i32);
+                            if settings_apply_and_reconnect(state, hwnd, &addr_text, &token_text) {
+                                let _ = DestroyWindow(hwnd);
+                            }
+                        } else {
+                            let addr_text = get_dlg_text(hwnd, IDC_ADDR_EDIT as i32);
+                            let mut probe = state.config.nas.clone();
+                            let unsaved = probe.set_addr(&addr_text)
+                                && probe.addr() != state.config.nas.addr();
+                            let msg = if unsaved {
+                                "测试连接成功，点击「确定」保存并连接"
+                            } else {
+                                "测试连接成功"
+                            };
+                            set_dlg_text(hwnd, IDC_TEST_RESULT as i32, msg);
+                        }
+                    }
+                    _ => {
+                        let msg = BRIDGE_TEST_MSG
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take())
+                            .unwrap_or_else(|| {
+                                "连接失败：请核对配对令牌，或检查 NAS 地址与网络".to_string()
+                            });
+                        set_dlg_text(hwnd, IDC_TEST_RESULT as i32, &msg);
+                    }
+                }
+                settings_update_account_status(hwnd, state);
                 settings_update_conn_status(hwnd, state);
                 LRESULT(0)
             }
@@ -8680,10 +10179,10 @@ fn settings_wndproc_impl(
                         cached_brush("set_about_hero", settings_rgb(0xF1, 0xF8, 0xF6)).0 as isize,
                     );
                 }
-                if same(IDC_CONN_LBL_ADDR_HINT)
-                    || same(IDC_CARDS_HINT_RIGHT)
+                if same(IDC_CARDS_HINT_RIGHT)
                     || same(IDC_SCREEN_LBL_MODEL)
                     || same(IDC_SCREEN_ITEMS_HINT)
+                    || same(IDC_FNOS_DESC2)
                 {
                     let _ = SetTextColor(hdc, set_hint_light());
                     return LRESULT(cached_brush("set_card", set_card_bg()).0 as isize);
@@ -8697,8 +10196,10 @@ fn settings_wndproc_impl(
                 let is_link =
                     same(IDC_ABOUT_BLOG) || same(IDC_ABOUT_SITE_LINK) || same(IDC_ABOUT_UPDATE);
                 let is_hint = same(IDC_SEC_CONN)
+                    || same(IDC_SEC_FNOS)
                     || same(IDC_SEC_CARDS)
                     || same(IDC_CONN_LBL_UI)
+                    || same(IDC_FNOS_DETAIL)
                     || same(IDC_CAP_LBL_LOOK)
                     || same(IDC_CAP_LBL_BEHAVIOR)
                     || same(IDC_SCREEN_LBL_COLOR)
@@ -8741,7 +10242,7 @@ fn settings_wndproc_impl(
                 let id = dis.ctl_id as usize;
 
                 // ---- 说明图标 ⓘ ----
-                if (IDC_HINT_ICON_BASE..IDC_HINT_ICON_BASE + HINT_COUNT).contains(&id) {
+                if hint_index(id).is_some() {
                     let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
                     let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
                     blit_ctl_bitmap(
@@ -8839,22 +10340,23 @@ fn settings_wndproc_impl(
                     return LRESULT(1);
                 }
 
-                // ---- 服务器 / 小屏卡片右上角状态：圆点 + 小字 ----
-                if id == IDC_CONN_STATUS || id == IDC_SCREEN_STATUS {
+                // ---- 飞牛账号状态：圆点 + 右对齐状态文字（与服务器卡片右上角同款） ----
+                if id == IDC_FNOS_STATUS {
                     let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
                     let mut buf = [0u16; 64];
                     let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
                     let text = String::from_utf16_lossy(&buf[..n]);
                     let (dot_key, dot, txt) = match text.as_str() {
-                        "已连接" | "由 NAS 端驱动（本机不占用设备）" | "连接成功" => {
-                            ("set_dot_ok", set_ok(), set_teal())
+                        "已授权" => ("set_dot_ok", set_ok(), set_teal()),
+                        "正在授权…" | "正在验证…" => {
+                            ("set_dot_accent", set_teal(), set_text2())
                         }
-                        "令牌错误" | "未连接（请检查 USB）" | "连接失败" => (
+                        "授权已失效" => (
                             "set_dot_bad",
                             settings_rgb(0xD9, 0x4A, 0x4A),
                             settings_rgb(0xC0, 0x39, 0x39),
                         ),
-                        "重连中" | "已启用（等待小屏）" => {
+                        "无法验证" => {
                             ("set_dot_warn", settings_rgb(0xD9, 0x9A, 0x2B), set_text2())
                         }
                         _ => ("set_dot_idle", settings_rgb(0xB6, 0xBD, 0xC7), set_hint()),
@@ -8867,8 +10369,110 @@ fn settings_wndproc_impl(
                     let _ = GetTextExtentPoint32W(dis.hdc, &buf[..n], &mut size);
                     let cy = (rc.top + rc.bottom) / 2;
                     let dot_cx = rc.right - size.cx - 12;
-                    // 已连接：绿点外加一圈浅绿柔光
-                    if text == "已连接" {
+                    if text == "已授权" {
+                        let old_brush = SelectObject(
+                            dis.hdc,
+                            HGDIOBJ(cached_brush("set_ok_soft", set_ok_soft()).0),
+                        );
+                        let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
+                        let _ = Ellipse(dis.hdc, dot_cx - 7, cy - 7, dot_cx + 7, cy + 7);
+                        let _ = SelectObject(dis.hdc, old_brush);
+                        let _ = SelectObject(dis.hdc, old_pen);
+                    }
+                    let old_brush = SelectObject(dis.hdc, HGDIOBJ(cached_brush(dot_key, dot).0));
+                    let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
+                    let _ = Ellipse(dis.hdc, dot_cx - 3, cy - 3, dot_cx + 4, cy + 4);
+                    let _ = SelectObject(dis.hdc, old_brush);
+                    let _ = SelectObject(dis.hdc, old_pen);
+                    let _ = SetTextColor(dis.hdc, txt);
+                    let mut trc = rc;
+                    trc.left = dot_cx + 4;
+                    let fmt = DRAW_TEXT_FORMAT(
+                        DT_RIGHT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
+                    );
+                    let mut draw_buf = buf[..n].to_vec();
+                    let _ = DrawTextW(dis.hdc, &mut draw_buf, &mut trc, fmt);
+                    return LRESULT(1);
+                }
+
+                // ---- 已授权身份块：飞牛圆形标识 + NAS 设备名（整体水平居中） ----
+                if id == IDC_FNOS_IDENTITY {
+                    let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
+                    let mut buf = [0u16; 160];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    let wide = buf[..n].to_vec();
+                    if !state.fnos_name_font.is_invalid() {
+                        let _ = SelectObject(dis.hdc, HGDIOBJ(state.fnos_name_font.0));
+                    }
+                    let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                    let mut size = SIZE::default();
+                    if !wide.is_empty() {
+                        let _ = GetTextExtentPoint32W(dis.hdc, &wide, &mut size);
+                    }
+                    let logo = 46;
+                    let gap = 12;
+                    let total = logo + gap + size.cx;
+                    let x0 = rc.left + ((rc.right - rc.left) - total) / 2;
+                    let cy = (rc.top + rc.bottom) / 2;
+                    blit_ctl_bitmap_alpha(
+                        dis.hdc,
+                        ctl_bitmap_alpha(logo, logo, CTL_KIND_FNOS_LOGO),
+                        x0,
+                        cy - logo / 2,
+                        logo,
+                        logo,
+                    );
+                    let _ = SetTextColor(dis.hdc, set_text());
+                    let mut trc = RECT {
+                        left: x0 + logo + gap,
+                        top: rc.top,
+                        right: rc.right,
+                        bottom: rc.bottom,
+                    };
+                    let fmt = DRAW_TEXT_FORMAT(
+                        DT_LEFT.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
+                    );
+                    let mut draw_buf = wide;
+                    let _ = DrawTextW(dis.hdc, &mut draw_buf, &mut trc, fmt);
+                    return LRESULT(1);
+                }
+
+                // ---- 服务器 / 小屏卡片右上角状态：圆点 + 小字 ----
+                if id == IDC_CONN_STATUS || id == IDC_SCREEN_STATUS {
+                    let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
+                    let mut buf = [0u16; 64];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    let text = String::from_utf16_lossy(&buf[..n]);
+                    let (dot_key, dot, txt) = match text.as_str() {
+                        "已连接"
+                        | "由 NAS 端驱动（本机不占用设备）"
+                        | "连接成功"
+                        | "局域网连接"
+                        | "公网连接" => ("set_dot_ok", set_ok(), set_teal()),
+                        "令牌错误"
+                        | "登录已失效"
+                        | "未连接（请检查 USB）"
+                        | "连接失败"
+                        | "NAS 已关闭外网连接" => (
+                            "set_dot_bad",
+                            settings_rgb(0xD9, 0x4A, 0x4A),
+                            settings_rgb(0xC0, 0x39, 0x39),
+                        ),
+                        "重连中" | "已启用（等待小屏）" | "需要飞牛登录" | "正在连接" => {
+                            ("set_dot_warn", settings_rgb(0xD9, 0x9A, 0x2B), set_text2())
+                        }
+                        _ => ("set_dot_idle", settings_rgb(0xB6, 0xBD, 0xC7), set_hint()),
+                    };
+                    if !state.strong_font.is_invalid() {
+                        let _ = SelectObject(dis.hdc, HGDIOBJ(state.strong_font.0));
+                    }
+                    let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                    let mut size = SIZE::default();
+                    let _ = GetTextExtentPoint32W(dis.hdc, &buf[..n], &mut size);
+                    let cy = (rc.top + rc.bottom) / 2;
+                    let dot_cx = rc.right - size.cx - 12;
+                    // 在线：绿点外加一圈浅绿柔光
+                    if matches!(text.as_str(), "已连接" | "局域网连接" | "公网连接") {
                         let old_brush = SelectObject(
                             dis.hdc,
                             HGDIOBJ(cached_brush("set_ok_soft", set_ok_soft()).0),
@@ -9219,6 +10823,87 @@ fn settings_wndproc_impl(
                     return LRESULT(1);
                 }
 
+                // ---- NAS 账号授权按钮：主操作（主题色实心）/ 次操作（低强调描边）----
+                if id == IDC_FNOS_LOGIN || id == IDC_FNOS_REAUTH || id == IDC_FNOS_LOGOUT {
+                    let _ = FillRect(dis.hdc, &rc, cached_brush("set_card", set_card_bg()));
+                    let disabled = (dis._item_state & 0x0004) != 0;
+                    let hot = HOT_BTN.load(Ordering::Relaxed) == id;
+                    let down = (dis._item_state & 0x0001) != 0;
+                    let mut buf = [0u16; 32];
+                    let n = GetWindowTextW(dis._hwnd_item, &mut buf).max(0) as usize;
+                    let mut text: Vec<u16> = buf[..n].to_vec();
+                    let fmt = DRAW_TEXT_FORMAT(
+                        DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0,
+                    );
+                    if id == IDC_FNOS_LOGIN || id == IDC_FNOS_REAUTH {
+                        // 主操作：实心主题色；登录中 / 验证中为禁用浅灰态
+                        let (fill_key, fill_rgb) = if disabled {
+                            ("set_btn_dis", settings_rgb(246, 248, 247))
+                        } else {
+                            settings_btn_fill(true, hot, down)
+                        };
+                        let old_brush =
+                            SelectObject(dis.hdc, HGDIOBJ(cached_brush(fill_key, fill_rgb).0));
+                        let old_pen = SelectObject(dis.hdc, GetStockObject(NULL_PEN));
+                        let _ = RoundRect(dis.hdc, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
+                        let _ = SelectObject(dis.hdc, old_brush);
+                        let _ = SelectObject(dis.hdc, old_pen);
+                        if !state.strong_font.is_invalid() {
+                            let _ = SelectObject(dis.hdc, HGDIOBJ(state.strong_font.0));
+                        }
+                        let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                        let _ = SetTextColor(
+                            dis.hdc,
+                            if disabled {
+                                set_hint()
+                            } else {
+                                settings_rgb(255, 255, 255)
+                            },
+                        );
+                        let mut trc = rc;
+                        let _ = DrawTextW(dis.hdc, &mut text, &mut trc, fmt);
+                    } else {
+                        // 次操作：低强调幽灵按钮（白底 + 细描边，悬停浅灰）
+                        let (fill_key, fill_rgb, line) = if disabled {
+                            ("set_card", set_card_bg(), Some(set_btn_line()))
+                        } else if down {
+                            (
+                                "set_btn2_down",
+                                settings_rgb(226, 229, 234),
+                                Some(set_btn_line()),
+                            )
+                        } else if hot {
+                            ("set_hover_soft", set_hover_soft(), Some(set_btn_line()))
+                        } else {
+                            ("set_card", set_card_bg(), Some(set_btn_line()))
+                        };
+                        let old_brush =
+                            SelectObject(dis.hdc, HGDIOBJ(cached_brush(fill_key, fill_rgb).0));
+                        let (old_pen, pen) = match line {
+                            Some(color) => {
+                                let pen = CreatePen(PS_SOLID, 1, color);
+                                (SelectObject(dis.hdc, HGDIOBJ(pen.0)), Some(pen))
+                            }
+                            None => (SelectObject(dis.hdc, GetStockObject(NULL_PEN)), None),
+                        };
+                        let _ = RoundRect(dis.hdc, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
+                        let _ = SelectObject(dis.hdc, old_brush);
+                        let _ = SelectObject(dis.hdc, old_pen);
+                        if let Some(pen) = pen {
+                            let _ = DeleteObject(HGDIOBJ(pen.0));
+                        }
+                        if !state.settings_font.is_invalid() {
+                            let _ = SelectObject(dis.hdc, HGDIOBJ(state.settings_font.0));
+                        }
+                        let _ = SetBkMode(dis.hdc, TRANSPARENT);
+                        let _ =
+                            SetTextColor(dis.hdc, if disabled { set_hint() } else { set_text2() });
+                        let mut trc = rc;
+                        let _ = DrawTextW(dis.hdc, &mut text, &mut trc, fmt);
+                    }
+                    return LRESULT(1);
+                }
+
                 // ---- 圆角次按钮：测试连接 / 令牌显隐 / 小屏页开关与重连 ----
                 if matches!(
                     id,
@@ -9233,8 +10918,8 @@ fn settings_wndproc_impl(
                     let disabled = (dis._item_state & 0x0004) != 0;
                     let hot = HOT_BTN.load(Ordering::Relaxed) == id;
                     let down = (dis._item_state & 0x0001) != 0;
-                    // 连接页的两个小按钮按设计稿：浅灰描边 / 测试连接用浅主色
-                    let mini = id == IDC_TEST_BUTTON || id == IDC_TOKEN_EYE;
+                    // 连接页的小按钮按设计稿：浅灰描边 / 测试连接用浅主色
+                    let mini = matches!(id, IDC_TEST_BUTTON | IDC_TOKEN_EYE);
                     let primary = id == IDC_TEST_BUTTON;
                     let (fill_key, fill_rgb, line) = if disabled {
                         (
@@ -9422,9 +11107,14 @@ fn settings_wndproc_impl(
                 // 地址或令牌改过，上次测试结果不再成立，状态回到实时连接
                 if code == EN_CHANGE_CODE
                     && (id as usize == IDC_ADDR_EDIT || id as usize == IDC_TOKEN_EDIT)
-                    && state.conn_test_status.take().is_some()
                 {
-                    settings_update_conn_status(hwnd, state);
+                    if state.conn_test_status.take().is_some() {
+                        settings_update_conn_status(hwnd, state);
+                    }
+                    // 地址在 FN ID 与局域网之间切换时，授权卡片（及授权按钮）跟着输入变
+                    if id as usize == IDC_ADDR_EDIT {
+                        settings_update_account_status(hwnd, state);
+                    }
                 }
 
                 // 自绘控件：BS_OWNERDRAW 不会自动切换选中态，这里先按控件类型维护状态；
@@ -9474,6 +11164,8 @@ fn settings_wndproc_impl(
                     settings_hide_hint(state, hwnd);
                     settings_show_page(hwnd, page);
                     settings_apply_page_header(hwnd, page);
+                    // 切回连接页时按当前授权状态恢复卡片内的显隐与按钮位置
+                    settings_update_account_status(hwnd, state);
                     settings_update_screen_status(hwnd, &state.config.screen);
                     settings_refresh_screen_buttons(hwnd, &state.config.screen);
                     // 自绘标签按新选中项重画
@@ -9487,7 +11179,7 @@ fn settings_wndproc_impl(
                     return LRESULT(0);
                 }
 
-                // 关于页：点更新提示——有新版本打开下载页，否则重试检查
+                // 关于页：点更新提示——有新版本弹出更新弹窗（展示版本号与更新日志），否则重新检查
                 if code == BN_CLICKED_CODE && id as usize == IDC_ABOUT_UPDATE {
                     match crate::update::available() {
                         Some(_) => match crate::update::download_state() {
@@ -9495,12 +11187,14 @@ fn settings_wndproc_impl(
                             crate::update::DownloadState::Done(path) => {
                                 launch_downloaded_installer(hwnd, &path);
                             }
-                            // 下载中：忽略重复点击
-                            crate::update::DownloadState::Downloading => {}
-                            // 未下载 / 上次失败：开始（或重试）应用内下载
-                            _ => crate::update::start_download(),
+                            // 未下载 / 下载中 / 上次失败：弹出更新弹窗，由用户点「立即下载 / 重试下载」
+                            _ => open_update_dialog(state, hwnd),
                         },
-                        None => crate::update::start_check(),
+                        None => {
+                            // 重新检查；查到新版本时由主循环自动弹更新弹窗
+                            UPDATE_PROMPT_PENDING.store(true, Ordering::SeqCst);
+                            crate::update::start_check();
+                        }
                     }
                     refresh_about_update(hwnd);
                     return LRESULT(0);
@@ -9694,37 +11388,30 @@ fn settings_wndproc_impl(
                     let text = get_dlg_text(hwnd, IDC_ADDR_EDIT as i32);
                     let token_text = get_dlg_text(hwnd, IDC_TOKEN_EDIT as i32);
                     let mut nas = state.config.nas.clone();
-                    let addr_ok = nas.set_addr(&text);
-                    if addr_ok {
-                        nas.token = token_text.trim().to_string();
-                        state.config.nas = nas;
-                    }
-                    settings_commit_options(state, hwnd);
-
-                    // 主机名同步给渲染侧并重绘一帧
-                    {
-                        let mut sh = match state.shared.write() {
-                            Ok(g) => g,
-                            Err(e) => {
-                                eprintln!(
-                                    "[App] RwLock poisoned in settings_wndproc final sync: {:?}",
-                                    e
-                                );
-                                return LRESULT(0);
-                            }
-                        };
-                        sh.nas_host = state.config.nas.host.clone();
-                        sh.bump_seq();
-                    }
-                    if addr_ok {
-                        let _ = state.cmd_tx.send(SourceCmd::SetTarget(
-                            state.config.nas.addr(),
-                            state.config.nas.token.clone(),
-                        ));
-                        let _ = DestroyWindow(hwnd);
-                    } else {
+                    if !nas.set_addr(&text) {
                         // 只拦地址：窗口留着让用户改地址，其余设置已经保存并生效
-                        set_dlg_text(hwnd, IDC_TEST_RESULT as i32, "地址格式无效，连接设置未保存");
+                        settings_commit_options(state, hwnd);
+                        set_dlg_text(
+                            hwnd,
+                            IDC_TEST_RESULT as i32,
+                            "FN ID 格式无效，连接设置未保存",
+                        );
+                    } else if nas.is_gateway()
+                        && crate::secure_store::load_for(&nas.addr())
+                            .unwrap_or_default()
+                            .trim()
+                            .is_empty()
+                        && !lan_direct_reachable(&nas.addr())
+                    {
+                        nas.token = token_text.trim().to_string();
+                        set_dlg_text(
+                            hwnd,
+                            IDC_TEST_RESULT as i32,
+                            "外网连接需要先完成「NAS 账号授权」",
+                        );
+                        settings_update_conn_status(hwnd, state);
+                    } else if settings_apply_and_reconnect(state, hwnd, &text, &token_text) {
+                        let _ = DestroyWindow(hwnd);
                     }
                 } else if id == 2 {
                     // IDCANCEL
@@ -9733,26 +11420,92 @@ fn settings_wndproc_impl(
                     let text = get_dlg_text(hwnd, IDC_ADDR_EDIT as i32);
                     let token_text = get_dlg_text(hwnd, IDC_TOKEN_EDIT as i32);
                     let mut nas = state.config.nas.clone();
-                    if !nas.set_addr(&text) {
-                        // 测试状态只走右上角徽章，不再写字段下方的静态文本
-                        state.conn_test_status = Some("连接失败");
+                    if crate::gateway::is_public_ip_addr(&text) {
+                        set_dlg_text(
+                            hwnd,
+                            IDC_TEST_RESULT as i32,
+                            crate::gateway::PUBLIC_IP_BLOCKED_MSG,
+                        );
+                        settings_update_conn_status(hwnd, state);
+                    } else if !nas.set_addr(&text) {
+                        set_dlg_text(hwnd, IDC_TEST_RESULT as i32, "FN ID 格式无效，请检查地址");
                         settings_update_conn_status(hwnd, state);
                     } else {
-                        state.conn_test_status = Some("连接中");
-                        settings_update_conn_status(hwnd, state);
-                        let token = token_text.trim().to_string();
-                        let hwnd_isize = hwnd.0 as isize;
-                        std::thread::spawn(move || {
-                            let ok = test_ws(&nas.addr(), &token).is_ok();
-                            let win = HWND(hwnd_isize as *mut _);
-                            let _ = PostMessageW(
-                                win,
-                                WM_SETTINGS_TEST_DONE,
-                                WPARAM(ok as usize),
-                                LPARAM(0),
-                            );
-                        });
+                        nas.token = token_text.trim().to_string();
+                        let cookie = crate::secure_store::load_for(&nas.addr()).unwrap_or_default();
+                        if nas.is_gateway()
+                            && cookie.trim().is_empty()
+                            && !lan_direct_reachable(&nas.addr())
+                        {
+                            set_dlg_text(hwnd, IDC_TEST_RESULT as i32, "请先完成「NAS 账号授权」");
+                            settings_update_conn_status(hwnd, state);
+                        } else {
+                            start_connection_test(state, hwnd, &nas, &cookie);
+                        }
                     }
+                } else if id == IDC_FNOS_LOGIN as u32 || id == IDC_FNOS_REAUTH as u32 {
+                    let text = get_dlg_text(hwnd, IDC_ADDR_EDIT as i32);
+                    let token_text = get_dlg_text(hwnd, IDC_TOKEN_EDIT as i32);
+                    let mut nas = state.config.nas.clone();
+                    if crate::gateway::is_public_ip_addr(&text) {
+                        state.account_note =
+                            Some(crate::gateway::PUBLIC_IP_BLOCKED_MSG.to_string());
+                        settings_update_account_status(hwnd, state);
+                    } else if !nas.set_addr(&text) {
+                        state.account_note =
+                            Some("FN ID 格式无效，请先填写正确的 FN ID".to_string());
+                        settings_update_account_status(hwnd, state);
+                    } else if !nas.is_gateway() {
+                        state.account_note =
+                            Some("NAS 账号授权仅用于 FN Connect 外网连接".to_string());
+                        settings_update_account_status(hwnd, state);
+                    } else if token_text.trim().is_empty() {
+                        state.account_note =
+                            Some("请先填写配对令牌，再进行 NAS 账号授权".to_string());
+                        settings_update_account_status(hwnd, state);
+                    } else {
+                        nas.token = token_text.trim().to_string();
+                        match crate::gateway_login::start(
+                            &nas.addr(),
+                            &nas.token,
+                            state.hwnd.0 as isize,
+                            WM_APP_FNOS_LOGIN,
+                        ) {
+                            Ok(()) => {
+                                state.account_prev = state.account_status;
+                                state.account_status = AccountStatus::LoggingIn;
+                                state.account_note = None;
+                                set_dlg_text(hwnd, IDC_TEST_RESULT as i32, "");
+                                settings_update_account_status(hwnd, state);
+                                settings_update_conn_status(hwnd, state);
+                            }
+                            Err(e) => {
+                                state.account_note = Some(e);
+                                settings_update_account_status(hwnd, state);
+                            }
+                        }
+                    }
+                } else if id == IDC_FNOS_LOGOUT as u32 {
+                    crate::gateway_login::cancel();
+                    crate::gateway_login::clear_profile();
+                    let _ = crate::secure_store::clear();
+                    state.config.nas.gateway_cookie.clear();
+                    state.config.nas.gateway_token.clear();
+                    if let Err(e) = crate::config::save(&state.config) {
+                        eprintln!("[App] 保存退出授权状态失败：{e}");
+                    }
+                    state.account_status = AccountStatus::LoggedOut;
+                    state.account_note = Some("已取消 NAS 账号授权".to_string());
+                    state.conn_test_status = None;
+                    set_dlg_text(hwnd, IDC_TEST_RESULT as i32, "");
+                    settings_update_account_status(hwnd, state);
+                    settings_update_conn_status(hwnd, state);
+                    let _ = state.cmd_tx.send(SourceCmd::SetTarget(
+                        state.config.nas.addr(),
+                        state.config.nas.token.clone(),
+                        String::new(),
+                        String::new(),
+                    ));
                 }
                 LRESULT(0)
             }
@@ -9761,6 +11514,8 @@ fn settings_wndproc_impl(
                 LRESULT(0)
             }
             WM_NCDESTROY => {
+                // 设置窗关闭时一并关掉从属的更新弹窗（字体随后释放）
+                close_update_dialog();
                 state.settings_hwnd = HWND(null_mut());
                 // 释放设置窗字体（每开一次窗建一个，关窗即回收）
                 if !state.settings_font.is_invalid() {
@@ -9790,6 +11545,10 @@ fn settings_wndproc_impl(
                 if !state.strong_font.is_invalid() {
                     let _ = DeleteObject(HGDIOBJ(state.strong_font.0));
                     state.strong_font = HFONT(null_mut());
+                }
+                if !state.fnos_name_font.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(state.fnos_name_font.0));
+                    state.fnos_name_font = HFONT(null_mut());
                 }
                 LRESULT(0)
             }
@@ -9839,30 +11598,501 @@ fn set_dlg_text(hwnd: HWND, id: i32, text: &str) {
     }
 }
 
-/// 临时连接 NAS /ws 验证地址与令牌。成功则关闭 socket 返回 Ok；
-/// 失败返回简短中文原因，用于设置窗“测试连接”提示。
-fn test_ws(addr: &str, token: &str) -> Result<(), String> {
-    use std::io::ErrorKind;
-    let url = format!("ws://{addr}/ws?token={token}");
-    match tungstenite::connect(&url) {
-        Ok((mut ws, _)) => {
-            let _ = ws.close(None);
-            Ok(())
-        }
-        Err(tungstenite::Error::Http(resp)) => {
-            let code = resp.status().as_u16();
-            if code == 401 || code == 403 {
-                Err("配对令牌错误".into())
-            } else {
-                Err(format!("服务器返回 {code}"))
+/// 测试连接失败原因：区分鉴权失败与其他错误。
+enum TestFail {
+    Auth,
+    /// 飞牛网关登录态失效：需要走浏览器重新确权
+    Reauth,
+    ExternalDisabled,
+    Other(String),
+}
+
+/// 保存连接设置并立即重连数据源。地址无效时保留设置窗并提示，返回 false。
+fn settings_apply_and_reconnect(
+    state: &mut AppState,
+    hwnd: HWND,
+    addr_text: &str,
+    token_text: &str,
+) -> bool {
+    let old_addr = state.config.nas.addr();
+    let mut nas = state.config.nas.clone();
+    if crate::gateway::is_public_ip_addr(addr_text) {
+        settings_commit_options(state, hwnd);
+        set_dlg_text(
+            hwnd,
+            IDC_TEST_RESULT as i32,
+            crate::gateway::PUBLIC_IP_BLOCKED_MSG,
+        );
+        return false;
+    }
+    if !nas.set_addr(addr_text) {
+        settings_commit_options(state, hwnd);
+        set_dlg_text(
+            hwnd,
+            IDC_TEST_RESULT as i32,
+            "FN ID 格式无效，连接设置未保存",
+        );
+        return false;
+    }
+    nas.token = token_text.trim().to_string();
+    // 旧版明文网关字段不再使用，统一从 DPAPI 安全存储取会话
+    nas.gateway_cookie.clear();
+    nas.gateway_token.clear();
+    let new_addr = nas.addr();
+    let addr_changed = old_addr != new_addr;
+    let target_session = if crate::gateway::is_gateway_addr(&new_addr) {
+        crate::secure_store::load_for(&new_addr)
+    } else {
+        None
+    };
+    state.config.nas = nas;
+    if addr_changed {
+        if target_session.is_none() {
+            // 切换目标地址后旧网关会话不再适用，清掉安全存储避免误用
+            let _ = crate::secure_store::clear();
+            state.account_status = AccountStatus::LoggedOut;
+            state.account_note = None;
+        } else {
+            // 新地址已有独立会话：先标记验证中，并用真实 /health 校验
+            state.account_status = AccountStatus::Checking;
+            state.account_note = None;
+            if !state.config.nas.token.trim().is_empty() {
+                spawn_account_check(
+                    state.hwnd,
+                    new_addr.clone(),
+                    state.config.nas.token.clone(),
+                    target_session.clone().unwrap_or_default(),
+                );
             }
         }
-        Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::ConnectionRefused => {
-            Err("无法连接到 NAS，请检查地址".into())
+    } else if !state.config.nas.is_gateway() {
+        state.account_status = AccountStatus::LoggedOut;
+        state.account_note = None;
+    }
+    settings_commit_options(state, hwnd);
+
+    // 主机名同步给渲染侧并重绘一帧
+    {
+        let mut sh = match state.shared.write() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!(
+                    "[App] RwLock poisoned in settings_apply_and_reconnect: {:?}",
+                    e
+                );
+                return false;
+            }
+        };
+        sh.nas_host = state.config.nas.display_host();
+        sh.bump_seq();
+    }
+    let cookie = target_session.unwrap_or_default();
+    let _ = state.cmd_tx.send(SourceCmd::SetTarget(
+        state.config.nas.addr(),
+        state.config.nas.token.clone(),
+        cookie.clone(),
+        String::new(),
+    ));
+    if state.config.nas.is_gateway()
+        && cookie.trim().is_empty()
+        && !lan_direct_reachable(&state.config.nas.addr())
+    {
+        // 不再自动打开浏览器中继；等待用户在连接页点击「飞牛账号登录」
+        dbg_log("gateway session missing after settings apply; need fnos login");
+    }
+    true
+}
+
+/// 网关地址的主机位于局域网且 18765 端口可达：可直连，无需打开浏览器页面确权。
+fn lan_direct_reachable(addr: &str) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Some(direct) = crate::gateway::lan_direct_addr(addr) else {
+        return false;
+    };
+    let Ok(addrs) = direct.to_socket_addrs() else {
+        return false;
+    };
+    addrs
+        .into_iter()
+        .any(|a| TcpStream::connect_timeout(&a, std::time::Duration::from_millis(800)).is_ok())
+}
+
+/// 授权卡片中部提示是否可见：仅在连接页、非身份块且文案非空时显示。
+fn fnos_msg_visible(on_conn: bool, show_identity: bool, msg: &str) -> bool {
+    on_conn && !show_identity && !msg.is_empty()
+}
+
+/// 「测试连接」鉴权失败文案：内网直连只有配对令牌校验，不提 NAS 账号授权。
+fn connection_auth_error(_addr: &str, gateway: bool) -> &'static str {
+    if gateway {
+        // 公网直连（含 https://公网IP:端口）同样走网关授权，提示需包含账号授权失效
+        "配对令牌错误或 NAS 账号授权已失效，请核对配对令牌后重试"
+    } else {
+        "配对令牌错误，请核对配对令牌后重试"
+    }
+}
+
+/// 后台测试连接：结果通过 WM_SETTINGS_TEST_DONE 发回（1 成功 / 2 认证失败 / 0 其他失败）。
+fn start_connection_test(
+    state: &mut AppState,
+    hwnd: HWND,
+    nas: &crate::config::NasConfig,
+    cookie: &str,
+) {
+    set_dlg_text(hwnd, IDC_TEST_RESULT as i32, "正在测试连接…");
+    state.conn_test_status = None;
+    settings_update_conn_status(hwnd, state);
+    if let Ok(mut g) = BRIDGE_TEST_MSG.lock() {
+        *g = None;
+    }
+    let addr = nas.addr();
+    let token = nas.token.clone();
+    let cookie = cookie.to_string();
+    let fnos = String::new();
+    let auth_error = connection_auth_error(&addr, nas.is_gateway());
+    let hwnd_isize = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let (code, msg) = match test_ws(&addr, &token, &cookie, &fnos) {
+            Ok(()) => (1usize, None),
+            Err(TestFail::Auth) => (2usize, Some(auth_error.to_string())),
+            Err(TestFail::Reauth) => (3usize, None),
+            Err(TestFail::ExternalDisabled) => (
+                2usize,
+                Some("NAS 已关闭外网连接，请在 NAS 管理页开启「允许外网连接」后重试".to_string()),
+            ),
+            Err(TestFail::Other(m)) => (0usize, Some(m)),
+        };
+        if let Some(m) = msg {
+            if let Ok(mut g) = BRIDGE_TEST_MSG.lock() {
+                *g = Some(m);
+            }
         }
-        Err(tungstenite::Error::Io(e)) if e.kind() == ErrorKind::TimedOut => {
-            Err("连接超时，请检查地址或网络".into())
+        let win = HWND(hwnd_isize as *mut _);
+        unsafe {
+            let _ = PostMessageW(win, WM_SETTINGS_TEST_DONE, WPARAM(code), LPARAM(0));
         }
-        Err(_) => Err("连接失败，请检查地址和令牌".into()),
+    });
+}
+
+/// 启动浏览器确权：在本机起临时桥接并打开飞牛官方登录页，管理页回跳后完成授权。
+/// 授权成功/失败都通过 WM_SETTINGS_TEST_DONE 发回设置窗（1=成功，其余=失败）。
+fn start_browser_bridge(
+    state: &mut AppState,
+    hwnd: HWND,
+    nas: &crate::config::NasConfig,
+    purpose: u8,
+) {
+    let base = nas.addr();
+    if let Ok(mut g) = BRIDGE_TEST_MSG.lock() {
+        *g = None;
+    }
+    state.bridge_pending = purpose;
+    if purpose == FNOS_PURPOSE_SAVE {
+        // 浏览器确权交付凭据时 WM_APP_GATEWAY_CRED 以 state.config.nas 匹配目标，先同步新地址与令牌
+        state.config.nas = nas.clone();
+    }
+    // 已经授权过的会话可直接复用，不必重新打开浏览器
+    if let Some(b) = crate::bridge::active_for(&base) {
+        if b.is_ws_open() {
+            state.conn_test_status = Some("连接成功");
+            settings_update_conn_status(hwnd, state);
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_SETTINGS_TEST_DONE, WPARAM(1), LPARAM(0));
+            }
+            return;
+        }
+    }
+    state.conn_test_status = Some("等待浏览器确认");
+    settings_update_conn_status(hwnd, state);
+    set_dlg_text(
+        hwnd,
+        IDC_TEST_RESULT as i32,
+        "请在打开的浏览器窗口中完成飞牛官方授权，授权成功后会自动连接",
+    );
+    let bridge = match crate::bridge::restart(&base) {
+        Ok(b) => {
+            // 通知 WsSource 醒过来改用新桥接（旧的失败会话停在 AuthFailed 等 SetTarget）
+            let _ = state.cmd_tx.send(SourceCmd::SetTarget(
+                base.clone(),
+                nas.token.clone(),
+                nas.gateway_cookie.clone(),
+                nas.gateway_token.clone(),
+            ));
+            b
+        }
+        Err(e) => {
+            if let Ok(mut g) = BRIDGE_TEST_MSG.lock() {
+                *g = Some(e);
+            }
+            state.bridge_pending = 0;
+            state.conn_test_status = Some("连接失败");
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_SETTINGS_TEST_DONE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+    };
+    if let Err(e) = crate::bridge::open_login(&bridge) {
+        if let Ok(mut g) = BRIDGE_TEST_MSG.lock() {
+            *g = Some(e);
+        }
+        state.bridge_pending = 0;
+        state.conn_test_status = Some("连接失败");
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_SETTINGS_TEST_DONE, WPARAM(0), LPARAM(0));
+        }
+        return;
+    }
+    let hwnd_isize = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let (code, msg) = loop {
+            if bridge.is_ws_open() {
+                break (1usize, None);
+            }
+            if let Some(e) = bridge.error() {
+                break (2usize, Some(e));
+            }
+            if bridge.page_abandoned() {
+                break (
+                    0usize,
+                    Some(
+                        "浏览器授权页面已关闭，已取消本次授权，请点击「测试连接」重新授权"
+                            .to_string(),
+                    ),
+                );
+            }
+            if std::time::Instant::now() >= deadline {
+                break (
+                    0usize,
+                    Some("等待浏览器登录超时，请点击「测试连接」重试".to_string()),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        };
+        if let Some(m) = msg {
+            if let Ok(mut g) = BRIDGE_TEST_MSG.lock() {
+                *g = Some(m);
+            }
+        }
+        let win = HWND(hwnd_isize as *mut _);
+        unsafe {
+            let _ = PostMessageW(win, WM_SETTINGS_TEST_DONE, WPARAM(code), LPARAM(0));
+        }
+    });
+}
+
+/// 临时连接 NAS /ws 验证地址与令牌。成功则关闭 socket 返回 Ok；
+/// 失败返回简短中文原因，用于设置窗“测试连接”提示。
+fn test_ws(addr: &str, token: &str, cookie: &str, fnos_token: &str) -> Result<(), TestFail> {
+    if crate::gateway::is_public_ip_addr(addr) {
+        return Err(TestFail::Other(
+            crate::gateway::PUBLIC_IP_BLOCKED_MSG.to_string(),
+        ));
+    }
+    if crate::gateway::is_gateway_addr(addr) {
+        if let Some(direct) = crate::gateway::lan_direct_addr(addr) {
+            if lan_direct_reachable(addr) {
+                return test_ws_lan(&direct, token);
+            }
+        }
+        return match crate::gateway::ws_connect(addr, token, cookie, fnos_token) {
+            Ok(_) => Ok(()),
+            Err(e) if e.external_disabled => Err(TestFail::ExternalDisabled),
+            Err(e) if e.reauth => Err(TestFail::Reauth),
+            Err(e) if e.auth => Err(TestFail::Auth),
+            Err(e) => Err(TestFail::Other(e.message)),
+        };
+    }
+    test_ws_lan(addr, token)
+}
+
+fn test_ws_lan(addr: &str, token: &str) -> Result<(), TestFail> {
+    let base = format!("https://{addr}");
+    match crate::gateway::ws_connect(&base, token, "", "") {
+        Ok(_) => Ok(()),
+        Err(e) if e.external_disabled => Err(TestFail::ExternalDisabled),
+        Err(e) if e.auth => Err(TestFail::Auth),
+        Err(e) if e.message.contains("连接网关失败") || e.message.contains("网关无响应") => {
+            Err(TestFail::Other("无法连接到 NAS，请检查地址".into()))
+        }
+        Err(e) => Err(TestFail::Other(e.message)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnos_detail_hidden_when_switching_away_from_connection_tab() {
+        assert!(fnos_msg_visible(true, false, "已取消 NAS 账号授权"));
+        assert!(!fnos_msg_visible(false, false, "已取消 NAS 账号授权"));
+        assert!(!fnos_msg_visible(true, true, "已取消 NAS 账号授权"));
+        assert!(!fnos_msg_visible(true, false, ""));
+    }
+
+    #[test]
+    fn lan_auth_failure_only_mentions_pairing_token() {
+        use crate::gateway::AddrKind;
+        for addr in ["192.168.1.200:18765", "8.8.8.8:18765"] {
+            assert_eq!(
+                connection_auth_error(addr, false),
+                "配对令牌错误，请核对配对令牌后重试"
+            );
+            assert!(!connection_auth_error(addr, false).contains("授权"));
+        }
+        assert!(
+            connection_auth_error("https://demo.5ddd.com/app/hetaocapsule", true)
+                .contains("NAS 账号授权已失效")
+        );
+        // 自建域名直连同样只有配对令牌校验；带 https 的公网 IP 走网关授权
+        assert_eq!(
+            connection_auth_error("nas.example.com:18765", false),
+            "配对令牌错误，请核对配对令牌后重试"
+        );
+        assert!(connection_auth_error("https://203.0.113.179:11689", true)
+            .contains("NAS 账号授权已失效"));
+        assert_eq!(
+            account_status_copy(false, AddrKind::PublicIp, AccountStatus::LoggedOut),
+            ("禁止连接", crate::gateway::PUBLIC_IP_BLOCKED_MSG)
+        );
+        assert_eq!(
+            account_status_copy(false, AddrKind::Domain, AccountStatus::LoggedOut).1,
+            "当前通过域名直连，无需 NAS 账号授权"
+        );
+    }
+
+    #[test]
+    fn account_status_copy_matches_states_and_has_no_internal_details() {
+        let expected = [
+            (AccountStatus::LoggedOut, "未授权", ""),
+            (AccountStatus::Checking, "正在验证…", ""),
+            (
+                AccountStatus::LoggingIn,
+                "正在授权…",
+                "请在飞牛登录窗口中完成 NAS 账号授权",
+            ),
+            (AccountStatus::LoggedIn, "已授权", ""),
+            (AccountStatus::Expired, "授权已失效", ""),
+            (
+                AccountStatus::Unverified,
+                "无法验证",
+                "暂时无法验证授权状态，请检查网络后重试",
+            ),
+        ];
+        for (status, label, msg) in expected {
+            let (s, d) = account_status_copy(true, crate::gateway::AddrKind::Domain, status);
+            assert_eq!(s, label);
+            assert_eq!(d, msg);
+            let joined = format!("{s}{d}");
+            for forbidden in [
+                "Cookie",
+                "cookie",
+                "Token",
+                "token",
+                "DPAPI",
+                "gateway_session",
+            ] {
+                assert!(
+                    !joined.contains(forbidden),
+                    "状态文案泄漏内部信息：{joined}"
+                );
+            }
+        }
+        // 已授权不再重复「已验证，可用于 FN Connect」——右上角徽标已经说明
+        let (_, logged_in_msg) = account_status_copy(
+            true,
+            crate::gateway::AddrKind::Domain,
+            AccountStatus::LoggedIn,
+        );
+        assert!(logged_in_msg.is_empty());
+        let (s, d) = account_status_copy(
+            false,
+            crate::gateway::AddrKind::LanIp,
+            AccountStatus::LoggedOut,
+        );
+        assert_eq!(s, "无需授权");
+        assert_eq!(d, "当前通过局域网内网连接，无需 NAS 账号授权");
+    }
+
+    #[test]
+    fn hint_icons_cover_fnos_info_and_fnos_tooltip() {
+        for (i, &id) in HINT_ICON_IDS.iter().enumerate() {
+            assert_eq!(hint_index(id), Some(i), "说明图标映射错误：{id}");
+        }
+        assert_eq!(hint_index(IDC_TOOLTIP), None);
+        assert_eq!(hint_index(IDC_SEC_FNOS), None);
+        let tip = HINT_TEXTS[hint_index(IDC_FNOS_INFO).expect("FNOS ⓘ 应映射到提示文案")];
+        assert!(tip.contains("FN Connect") && tip.contains("外网连接"));
+        assert_eq!(HINT_ICON_IDS.len(), HINT_TEXTS.len());
+    }
+
+    #[test]
+    fn fnos_logo_mark_renders_white_on_blue_circle() {
+        let pm = render_ctl_pixmap(46, 46, CTL_KIND_FNOS_LOGO).expect("logo pixmap");
+        let (mut white, mut blue, mut transparent) = (0usize, 0usize, 0usize);
+        for px in pm.data().chunks_exact(4) {
+            let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+            if a == 0 {
+                transparent += 1;
+            } else if a > 200 && r > 180 && g > 180 && b > 180 {
+                white += 1;
+            } else if a > 200 && b > 180 && r < 80 {
+                blue += 1;
+            }
+        }
+        assert!(blue > 500, "蓝色圆底像素过少：{blue}");
+        assert!(white > 80, "白色飞牛标识像素过少：{white}");
+        assert!(transparent > 0, "圆外应保持透明（AlphaBlend 叠在卡片上）");
+    }
+
+    #[test]
+    fn connection_page_cards_keep_three_sections_without_overlap() {
+        let cards = settings_page_cards(0);
+        assert_eq!(
+            cards.len(),
+            3,
+            "连接页应为服务器 / NAS 账号授权 / 界面三张卡片"
+        );
+        for pair in cards.windows(2) {
+            let bottom = pair[0].1 + pair[0].3;
+            assert!(bottom <= pair[1].1, "卡片发生重叠：{pair:?}");
+            assert!(pair[1].1 - bottom >= 6, "卡片间距过小：{pair:?}");
+        }
+        let last_bottom = cards[2].1 + cards[2].3;
+        assert!(last_bottom <= SETTINGS_CLIENT_H - 16 - 30 - 20);
+    }
+
+    #[test]
+    fn gateway_input_follows_typed_address_over_saved_one() {
+        // 已保存为局域网地址
+        let lan = crate::config::NasConfig {
+            host: "192.168.1.126".into(),
+            port: 18765,
+            token: "t".into(),
+            gateway_cookie: String::new(),
+            gateway_token: String::new(),
+        };
+        // 输入 FN ID → 展示网关授权卡片
+        assert!(settings_input_is_gateway(&lan, "demo"));
+        assert!(settings_input_is_gateway(
+            &lan,
+            "https://demo.5ddd.com/app/hetaocapsule"
+        ));
+        // 仍为局域网地址 / 清空输入 → 沿用已保存地址
+        assert!(!settings_input_is_gateway(&lan, "192.168.1.126:18765"));
+        assert!(!settings_input_is_gateway(&lan, ""));
+
+        // 已保存为网关地址
+        let gw = crate::config::NasConfig {
+            host: "https://demo.5ddd.com/app/hetaocapsule".into(),
+            port: 18765,
+            token: "t".into(),
+            gateway_cookie: String::new(),
+            gateway_token: String::new(),
+        };
+        assert!(settings_input_is_gateway(&gw, "demo"));
+        assert!(!settings_input_is_gateway(&gw, "192.168.1.126:18765"));
     }
 }

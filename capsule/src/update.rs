@@ -12,12 +12,15 @@ use std::sync::Mutex;
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
 };
 
 /// 官网更新清单（与 hetao.mzl.cc 的静态文件对应）。
 pub const MANIFEST_URL: &str = "https://hetao.mzl.cc/update.json";
+/// 更新清单与安装包只允许来自该 HTTPS 主机，禁止清单把下载指向任意外站。
+pub const ALLOWED_UPDATE_HOST: &str = "hetao.mzl.cc";
 /// 单次响应上限，防止异常响应把内存吃满。
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const TIMEOUT_MS: i32 = 5_000;
@@ -26,10 +29,23 @@ const TIMEOUT_MS: i32 = 5_000;
 pub struct Release {
     pub version: String,
     pub url: String,
-    /// 安装包 SHA256（小写十六进制，64 位）。清单提供则下载后强制校验。
-    pub sha256: Option<String>,
-    #[allow(dead_code)] // 预留给后续在关于页展开更新说明
+    /// 安装包 SHA256（小写十六进制，64 位），清单必须提供，下载后强制校验。
+    pub sha256: String,
+    /// 更新日志（清单 `notes`，在更新弹窗里展示）。
     pub notes: String,
+}
+
+/// 更新弹窗展示的更新日志；清单未提供时给一句兜底说明。
+/// 统一成 CRLF：多行 EDIT 只认 \r\n，单个 \n 会被画成空格。
+pub fn changelog_text(notes: &str) -> String {
+    let t = notes.trim();
+    if t.is_empty() {
+        "本次更新包含问题修复与体验优化。".to_string()
+    } else {
+        t.replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -79,7 +95,7 @@ pub fn download_state() -> DownloadState {
 }
 
 /// 应用内下载当前可用新版本到本机「下载」目录（幂等）。
-/// 只下载、不自动运行安装包；下载完成后由关于页的「立即安装」按钮启动；失败可重试。
+/// 下载完成后由主循环自动启动安装包；失败可重试。
 pub fn start_download() {
     let Some(rel) = available() else {
         return;
@@ -93,7 +109,7 @@ pub fn start_download() {
     std::thread::spawn(move || {
         let result = (|| -> Result<PathBuf, String> {
             let dest = download_dir().join(file_name_for(&rel));
-            http_download(&rel.url, &dest, rel.sha256.as_deref())?;
+            http_download(&rel.url, &dest, &rel.sha256)?;
             Ok(dest)
         })();
         if let Ok(mut g) = DOWNLOAD.lock() {
@@ -120,18 +136,41 @@ fn download_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// 安装包文件名：优先取 URL 末段（`.exe`），否则按版本号生成。
+/// 安装包文件名：只接受 URL 末段的纯文件名（禁止斜杠/反斜杠/`..`/盘符），
+/// 不合法时按清洗后的版本号生成，避免写文件逃出下载目录。
 fn file_name_for(rel: &Release) -> String {
     if let Some(seg) = rel.url.rsplit('/').next() {
         let name = seg.split(['?', '#']).next().unwrap_or(seg);
-        if !name.is_empty() && name.to_ascii_lowercase().ends_with(".exe") {
+        if is_safe_exe_name(name) {
             return name.to_string();
         }
     }
-    format!("hetao-capsule-setup-{}.exe", rel.version)
+    let ver: String = rel
+        .version
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+    let ver = if ver.is_empty() || ver.contains("..") {
+        "latest".to_string()
+    } else {
+        ver
+    };
+    format!("hetao-capsule-setup-{ver}.exe")
 }
 
-/// 关于页那一行文字。
+fn is_safe_exe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && name.to_ascii_lowercase().ends_with(".exe")
+}
+
+/// 关于页「更新状态」左侧文字（保持简短，避免卡片窄宽度下被截断）。
 pub fn display_text() -> String {
     let local = env!("CARGO_PKG_VERSION");
     match state() {
@@ -139,11 +178,26 @@ pub fn display_text() -> String {
         State::Latest(_) => format!("已是最新版本 v{local}"),
         State::Available(r) => match download_state() {
             DownloadState::Downloading => format!("正在下载 v{}…", r.version),
-            DownloadState::Done(_) => format!("已下载 v{}，点此立即安装", r.version),
-            DownloadState::Failed(_) => format!("下载失败，点此重试 v{}", r.version),
-            DownloadState::Idle => format!("发现新版本 v{}，点此下载", r.version),
+            DownloadState::Done(_) => format!("已下载 v{}", r.version),
+            DownloadState::Failed(_) => "下载失败".to_string(),
+            DownloadState::Idle => format!("发现新版本 v{}", r.version),
         },
-        State::Failed => "暂时无法检查更新，点此重试".to_string(),
+        State::Failed => "暂时无法检查更新".to_string(),
+    }
+}
+
+/// 关于页「更新状态」行右侧的操作文字（空串表示不显示，避免与左侧状态重复）。
+pub fn action_text() -> &'static str {
+    match state() {
+        State::Unknown | State::Latest(_) => "检查更新",
+        State::Checking => "",
+        State::Failed => "重试",
+        State::Available(_) => match download_state() {
+            DownloadState::Idle => "查看更新",
+            DownloadState::Downloading => "",
+            DownloadState::Done(_) => "立即安装",
+            DownloadState::Failed(_) => "重试",
+        },
     }
 }
 
@@ -202,21 +256,23 @@ fn parse_release(body: &str) -> Result<Release, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("清单缺少 url")?;
+    let (url_host, _) = split_url(url)?;
+    if !url_host.eq_ignore_ascii_case(ALLOWED_UPDATE_HOST) {
+        return Err(format!("清单下载地址主机不在白名单：{url_host}"));
+    }
     let notes = v
         .get("notes")
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    let sha256 = match v.get("sha256").and_then(|x| x.as_str()) {
-        Some(raw) => {
-            let s = raw.trim().to_ascii_lowercase();
-            if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("清单 sha256 格式不合法".to_string());
-            }
-            Some(s)
-        }
-        None => None,
-    };
+    let raw_sha = v
+        .get("sha256")
+        .and_then(|x| x.as_str())
+        .ok_or("清单缺少 sha256")?;
+    let sha256 = raw_sha.trim().to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("清单 sha256 格式不合法".to_string());
+    }
     Ok(Release {
         version: version.to_string(),
         url: url.to_string(),
@@ -253,8 +309,11 @@ fn split_url(url: &str) -> Result<(String, String), String> {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
-    if host.is_empty() {
-        return Err("清单地址缺少主机名".to_string());
+    if host.is_empty()
+        || host.contains(['@', '\\', ' ', '\t', '\r', '\n'])
+        || path.contains(['\r', '\n'])
+    {
+        return Err("清单地址格式不合法".to_string());
     }
     Ok((host.to_string(), path.to_string()))
 }
@@ -266,6 +325,9 @@ fn wide(s: &str) -> Vec<u16> {
 /// WinHTTP GET；任何失败都返回可读错误字符串。
 fn http_get(url: &str) -> Result<String, String> {
     let (host, path) = split_url(url)?;
+    if !host.eq_ignore_ascii_case(ALLOWED_UPDATE_HOST) {
+        return Err(format!("更新地址主机不在白名单：{host}"));
+    }
     let agent = wide("HetaoCapsule-UpdateCheck/1.0");
     let host_w = wide(&host);
     let path_w = wide(&path);
@@ -302,6 +364,13 @@ fn http_get(url: &str) -> Result<String, String> {
                 Err("WinHttpOpenRequest 失败".to_string())
             } else {
                 let r = (|| -> Result<String, String> {
+                    let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+                    let policy_bytes = policy.to_ne_bytes();
+                    let _ = WinHttpSetOption(
+                        Some(request),
+                        WINHTTP_OPTION_REDIRECT_POLICY,
+                        Some(&policy_bytes),
+                    );
                     WinHttpSendRequest(request, None, None, 0, 0, 0)
                         .map_err(|e| format!("发送请求失败：{e}"))?;
                     WinHttpReceiveResponse(request, std::ptr::null_mut())
@@ -343,11 +412,16 @@ fn http_get(url: &str) -> Result<String, String> {
 }
 
 /// WinHTTP 流式下载二进制到 `dest`；失败时删除半截文件。
-/// 边下边算 SHA256：清单给了摘要就必须一致，否则删除并报错；
-/// 没给摘要时退回 MZ 头校验，避免把错误页面存成 .exe。
-fn http_download(url: &str, dest: &Path, expected_sha256: Option<&str>) -> Result<(), String> {
+/// 边下边算 SHA256，必须与清单摘要一致；同时校验 MZ 头并禁止重定向。
+fn http_download(url: &str, dest: &Path, expected_sha256: &str) -> Result<(), String> {
+    if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("下载缺少有效的 SHA256 摘要".to_string());
+    }
     use std::io::{Read, Write};
     let (host, path) = split_url(url)?;
+    if !host.eq_ignore_ascii_case(ALLOWED_UPDATE_HOST) {
+        return Err(format!("下载地址主机不在白名单：{host}"));
+    }
     let agent = wide("HetaoCapsule-UpdateCheck/1.0");
     let host_w = wide(&host);
     let path_w = wide(&path);
@@ -384,6 +458,13 @@ fn http_download(url: &str, dest: &Path, expected_sha256: Option<&str>) -> Resul
                 Err("WinHttpOpenRequest 失败".to_string())
             } else {
                 let r = (|| -> Result<(), String> {
+                    let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+                    let policy_bytes = policy.to_ne_bytes();
+                    let _ = WinHttpSetOption(
+                        Some(request),
+                        WINHTTP_OPTION_REDIRECT_POLICY,
+                        Some(&policy_bytes),
+                    );
                     WinHttpSendRequest(request, None, None, 0, 0, 0)
                         .map_err(|e| format!("发送请求失败：{e}"))?;
                     WinHttpReceiveResponse(request, std::ptr::null_mut())
@@ -423,10 +504,8 @@ fn http_download(url: &str, dest: &Path, expected_sha256: Option<&str>) -> Resul
                         return Err("下载内容为空".to_string());
                     }
                     let actual = hasher.finish_hex();
-                    if let Some(want) = expected_sha256 {
-                        if !actual.eq_ignore_ascii_case(want) {
-                            return Err(format!("安装包 SHA256 校验失败（实际 {actual}）"));
-                        }
+                    if !actual.eq_ignore_ascii_case(expected_sha256) {
+                        return Err(format!("安装包 SHA256 校验失败（实际 {actual}）"));
                     }
                     Ok(())
                 })();
@@ -469,28 +548,48 @@ mod tests {
         assert!(!is_newer("1.0.0.0", "0.3.16"), "四段式视为非法");
     }
 
-    #[test]
-    fn parses_manifest() {
-        let rel = parse_release(
-            r#"{"version":"0.3.20","url":"https://x/download","notes":"修了点东西"}"#,
-        )
-        .expect("parse");
-        assert_eq!(rel.version, "0.3.20");
-        assert_eq!(rel.url, "https://x/download");
-        assert_eq!(rel.notes, "修了点东西");
-        assert_eq!(rel.sha256, None);
+    const SHA: &str = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+
+    fn manifest(url: &str, sha_json: &str) -> String {
+        format!(r#"{{"version":"0.3.20","url":"{url}","notes":"修了点东西"{sha_json}}}"#)
     }
 
     #[test]
-    fn parses_sha256_and_normalizes_case() {
-        let rel = parse_release(
-            r#"{"version":"0.3.20","url":"https://x/a.exe","sha256":"AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899"}"#,
-        )
-        .expect("parse");
-        assert_eq!(
-            rel.sha256.as_deref(),
-            Some("aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899")
+    fn parses_manifest_with_mandatory_sha() {
+        let body = manifest(
+            "https://hetao.mzl.cc/files/a.exe",
+            &format!(",\"sha256\":\"{SHA}\""),
         );
+        let rel = parse_release(&body).expect("parse");
+        assert_eq!(rel.version, "0.3.20");
+        assert_eq!(rel.url, "https://hetao.mzl.cc/files/a.exe");
+        assert_eq!(rel.notes, "修了点东西");
+        assert_eq!(rel.sha256, SHA);
+    }
+
+    #[test]
+    fn rejects_missing_or_bad_sha_and_foreign_host() {
+        assert!(parse_release(&manifest("https://hetao.mzl.cc/files/a.exe", "")).is_err());
+        assert!(parse_release(&manifest(
+            "https://hetao.mzl.cc/files/a.exe",
+            ",\"sha256\":\"abc\""
+        ))
+        .is_err());
+        assert!(parse_release(&manifest(
+            "https://hetao.mzl.cc/files/a.exe",
+            ",\"sha256\":\"zzbbccddeeff00112233445566778899aabbccddeeff00112233445566778899\""
+        ))
+        .is_err());
+        assert!(parse_release(&manifest(
+            "https://evil.example/a.exe",
+            &format!(",\"sha256\":\"{SHA}\"")
+        ))
+        .is_err());
+        assert!(parse_release(&manifest(
+            "http://hetao.mzl.cc/a.exe",
+            &format!(",\"sha256\":\"{SHA}\"")
+        ))
+        .is_err());
     }
 
     #[test]
@@ -498,11 +597,6 @@ mod tests {
         assert!(parse_release(r#"{"url":"https://x"}"#).is_err());
         assert!(parse_release(r#"{"version":"1.0.0"}"#).is_err());
         assert!(parse_release("not json").is_err());
-        assert!(parse_release(r#"{"version":"1.0.0","url":"https://x","sha256":"abc"}"#).is_err());
-        assert!(parse_release(
-            r#"{"version":"1.0.0","url":"https://x","sha256":"zzbbccddeeff00112233445566778899aabbccddeeff00112233445566778899"}"#
-        )
-        .is_err());
     }
 
     #[test]
@@ -516,6 +610,21 @@ mod tests {
             ("hetao.mzl.cc".to_string(), "/".to_string())
         );
         assert!(split_url("http://hetao.mzl.cc/x").is_err());
+        assert!(split_url("https://user@hetao.mzl.cc/x").is_err());
+    }
+
+    #[test]
+    fn changelog_text_normalizes_newlines_and_falls_back() {
+        assert_eq!(
+            changelog_text("修复若干问题\n优化体验"),
+            "修复若干问题\r\n优化体验"
+        );
+        assert_eq!(
+            changelog_text("修复若干问题\r\n优化体验"),
+            "修复若干问题\r\n优化体验"
+        );
+        assert_eq!(changelog_text("   "), "本次更新包含问题修复与体验优化。");
+        assert_eq!(changelog_text(""), "本次更新包含问题修复与体验优化。");
     }
 
     #[test]
@@ -525,20 +634,41 @@ mod tests {
     }
 
     #[test]
-    fn download_file_name_prefers_url_tail() {
-        let plain = Release {
+    fn download_file_name_is_sanitized() {
+        let rel = |url: &str| Release {
             version: "0.3.20".into(),
-            url: "https://x/download".into(),
-            sha256: None,
+            url: url.into(),
+            sha256: SHA.into(),
             notes: String::new(),
         };
-        assert_eq!(file_name_for(&plain), "hetao-capsule-setup-0.3.20.exe");
-        let exe = Release {
-            version: "0.3.20".into(),
-            url: "https://x/files/hetao-capsule-setup-0.3.20.exe?src=app".into(),
-            sha256: None,
+        assert_eq!(
+            file_name_for(&rel("https://hetao.mzl.cc/download")),
+            "hetao-capsule-setup-0.3.20.exe"
+        );
+        assert_eq!(
+            file_name_for(&rel(
+                "https://hetao.mzl.cc/files/hetao-capsule-setup-0.3.20.exe?src=app"
+            )),
+            "hetao-capsule-setup-0.3.20.exe"
+        );
+        // 反斜杠、盘符、`..` 一律不接受，回退到版本号生成的固定文件名
+        assert_eq!(
+            file_name_for(&rel("https://hetao.mzl.cc/files/..\\..\\Startup\\evil.exe")),
+            "hetao-capsule-setup-0.3.20.exe"
+        );
+        assert_eq!(
+            file_name_for(&rel("https://hetao.mzl.cc/files/C:evil.exe")),
+            "hetao-capsule-setup-0.3.20.exe"
+        );
+        let bad_version = Release {
+            version: "../../x".into(),
+            url: "https://hetao.mzl.cc/files/..\\evil.exe".into(),
+            sha256: SHA.into(),
             notes: String::new(),
         };
-        assert_eq!(file_name_for(&exe), "hetao-capsule-setup-0.3.20.exe");
+        assert_eq!(
+            file_name_for(&bad_version),
+            "hetao-capsule-setup-latest.exe"
+        );
     }
 }

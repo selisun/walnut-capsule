@@ -268,6 +268,28 @@ button.tiny{padding:4px 10px;font-size:12px;border-radius:7px}
 .chip-ip{font-family:ui-monospace,Consolas,monospace;font-size:12px;background:#f3f4f6;border-radius:6px;padding:2px 8px}
 .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#111827;color:#fff;padding:9px 16px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;box-shadow:0 4px 12px rgba(0,0,0,.2);z-index:10}
 .toast.show{opacity:1}
+.bridge-bar{position:fixed;top:0;left:0;right:0;display:none;align-items:center;gap:10px;padding:8px 16px;background:#1d4ed8;color:#fff;font-size:13px;z-index:20;box-shadow:0 2px 8px rgba(0,0,0,.18)}
+.bridge-bar .dot{width:8px;height:8px;border-radius:50%;background:#93c5fd;flex:none}
+.bridge-bar .txt{flex:1;min-width:0}
+.bridge-bar button{flex:none;background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.35);border-radius:7px;padding:4px 10px;font-size:12px;cursor:pointer}
+.bridge-bar button:hover{background:rgba(255,255,255,.28)}
+.bridge-bar.err{background:#b91c1c}
+body.bridge-mode .shell,body.bridge-mode .bridge-bar{display:none!important}
+.bm{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:linear-gradient(160deg,#f0fdf4,#ecfeff);z-index:30}
+.bm.hide{display:none}
+.bm-card{width:min(420px,100%);background:#fff;border:1px solid #e5e7eb;border-radius:18px;box-shadow:0 12px 32px rgba(15,23,42,.10);padding:34px 28px 26px;text-align:center}
+.bm-card img{width:56px;height:56px;border-radius:14px;margin-bottom:14px}
+.bm-card h2{margin:0 0 18px;font-size:18px;color:#111827}
+.bm-state{display:inline-flex;align-items:center;gap:8px;font-size:14px;color:#1d4ed8;background:#eff6ff;border-radius:12px;padding:9px 16px;line-height:1.5;text-align:left}
+.bm-state .dot{width:8px;height:8px;border-radius:50%;background:currentColor;flex:none;animation:bmPulse 1.2s ease-in-out infinite}
+.bm.ok .bm-state{color:#15803d;background:#f0fdf4}
+.bm.ok .bm-state .dot{animation:none}
+.bm.err .bm-state{color:#b91c1c;background:#fef2f2}
+.bm.err .bm-state .dot{animation:none}
+@keyframes bmPulse{0%,100%{opacity:.35}50%{opacity:1}}
+.bm-hint{margin-top:16px;font-size:12px;color:#9ca3af;line-height:1.6}
+.bm-btn{margin-top:22px;background:#fff;color:#475569;border:1px solid #e5e7eb;border-radius:8px;padding:7px 16px;font-size:13px;cursor:pointer}
+.bm-btn:hover{background:#f8fafc}
 @media (max-width:900px){
   .shell{display:flex;flex-direction:column;height:100vh}
   .side{width:auto;height:auto;position:static;z-index:5;flex:none;flex-direction:row;align-items:center;gap:12px;padding:10px 14px;border-right:0;border-bottom:1px solid #e5e7eb;overflow:hidden}
@@ -305,9 +327,51 @@ button.tiny{padding:4px 10px;font-size:12px;border-radius:7px}
   .tbl td .sub{text-align:right}
   .tbl td.value{text-align:right}
 }
+/* 外网连接卡片 */
+.ext-card{padding:0;overflow:hidden}
+.ext-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 20px;border-bottom:1px solid #eef1f5}
+.ext-title{display:flex;align-items:center;gap:12px;min-width:0}
+.ext-title .ic{width:42px;height:42px;flex:none;border-radius:12px;background:#12463a;color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 2px 6px rgba(18,70,58,.22)}
+.ext-title .ic svg{width:20px;height:20px}
+.ext-title h2{margin:0;font-size:16px;font-weight:700;color:#111827}
+.ext-badge{display:inline-flex;align-items:center;gap:6px;flex:none;padding:4px 12px;border-radius:999px;font-size:12.5px;font-weight:600;background:#e8f5ed;color:#15803d}
+.ext-badge::before{content:'';width:7px;height:7px;border-radius:50%;background:#16a34a;flex:none}
+.ext-badge.off{background:#f1f3f7;color:#64748b}
+.ext-badge.off::before{background:#94a3b8}
+.ext-body{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 20px 0}
+.ext-info{min-width:0}
+.ext-info label{display:block;font-size:14px;font-weight:600;color:#111827;cursor:pointer}
+.ext-desc{margin:4px 0 0;font-size:12.5px;line-height:1.6;color:#6b7280}
+.switch{position:relative;flex:none;width:46px;height:26px;cursor:pointer}
+.switch input{position:absolute;opacity:0;width:0;height:0}
+.switch .track{position:absolute;inset:0;border-radius:999px;background:#cbd5e1;transition:background .18s}
+.switch .thumb{position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .18s}
+.switch input:checked + .track{background:#15803d}
+.switch input:checked + .track .thumb{transform:translateX(20px)}
+.switch input:disabled + .track{opacity:.6}
+.switch input:focus-visible + .track{outline:2px solid #86c9a6;outline-offset:2px}
+.ext-status{display:flex;align-items:center;gap:8px;margin:14px 20px 0;padding:10px 12px;border-radius:10px;font-size:12.5px;font-weight:600;background:#eef7f1;border:1px solid #d5eadc;color:#15803d}
+.ext-status::before{content:'✓';flex:none;font-weight:700}
+.ext-status.off{background:#f6f7f9;border-color:#e5e8ee;color:#64748b}
+.ext-status.off::before{content:'–'}
+.ext-status.pending{background:#f6f7f9;border-color:#e5e8ee;color:#64748b}
+.ext-status.pending::before{content:'…'}
+.ext-status.err{background:#fdf4f4;border-color:#f5dcdc;color:#b91c1c}
+.ext-status.err::before{content:'!'}
+.ext-help{margin:12px 20px 18px;font-size:12px;line-height:1.7;color:#9aa3b2}
 </style>
 </head>
 <body>
+<div class="bridge-bar" id="bridgeBar"><span class="dot"></span><span class="txt" id="bridgeText"></span><button type="button" id="bridgeStop">结束连接</button></div>
+<div class="bm hide" id="bridgeMode">
+  <div class="bm-card">
+    <img src="api/icon" alt="核桃胶囊" onerror="this.style.display='none'">
+    <h2>核桃胶囊 · 外网连接确权</h2>
+    <div class="bm-state"><span class="dot"></span><span id="bmText">正在确认飞牛登录状态…</span></div>
+    <div class="bm-hint" id="bmHint">请保持本页面打开，确权完成后电脑端会自动接管连接。</div>
+    <button type="button" class="bm-btn" id="bmStop">结束连接</button>
+  </div>
+</div>
 <div class="shell">
 <aside class="side">
   <div class="brand"><img id="brandIcon" src="api/icon" alt="核桃胶囊" onerror="this.style.display='none'"><span class="logo">核桃胶囊</span></div>
@@ -527,7 +591,7 @@ button.tiny{padding:4px 10px;font-size:12px;border-radius:7px}
 <section class="card tok-main">
   <div class="tok-card-head">
     <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></div>
-    <div><h2>当前配对令牌</h2><p>仅管理员可查看完整令牌</p></div>
+    <div><h2>配对令牌</h2><p>仅管理员可查看完整令牌</p></div>
   </div>
   <div class="token-row">
     <div class="tok-field">
@@ -538,6 +602,27 @@ button.tiny{padding:4px 10px;font-size:12px;border-radius:7px}
     <button id="copyBtn" class="tok-copy">复制</button>
   </div>
   <p class="tok-note"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4m0-4h.01"/></svg><span>令牌默认打码，点「显示 / 复制」需当前用户为管理员。复制后粘贴到电脑客户端「设置 NAS 连接」的配对令牌一栏。</span></p>
+</section>
+<section class="card ext-card" style="margin-top:14px">
+  <div class="ext-head">
+    <div class="ext-title">
+      <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span>
+      <h2>公网连接</h2>
+    </div>
+    <span id="externalBadge" class="ext-badge off">已关闭</span>
+  </div>
+  <div class="ext-body">
+    <div class="ext-info">
+      <label for="allowExternal">允许公网连接</label>
+      <p class="ext-desc">关闭后公网无法访问，局域网直连仍可用。</p>
+    </div>
+    <label class="switch" aria-label="允许公网连接">
+      <input id="allowExternal" type="checkbox">
+      <span class="track"><span class="thumb"></span></span>
+    </label>
+  </div>
+  <div id="externalMsg" class="ext-status off">正在读取公网连接设置…</div>
+  <p class="ext-help">电脑端在「设置 › 连接」填写 FN ID 和配对令牌，并完成 NAS 账号授权即可公网连接。</p>
 </section>
 <div class="tok-grid">
   <section class="tok-panel">
@@ -611,15 +696,26 @@ function fmtBytes(n){
 }
 // 令牌默认只显示打码值；完整值由管理员点“显示/复制”时向 /api/token 获取。
 var tokenPlain = '';
+var tokenMasked = '';
+var tokenShown = false;
 // 当前生效网卡名（协商速率按此网卡保存）
 var effIface = '';
+function setShowBtn(shown){
+  var b = document.getElementById('showBtn');
+  if (b) b.textContent = shown ? '隐藏' : '显示';
+}
 function setTokenMasked(m){
   tokenPlain = '';
+  tokenMasked = m || '';
+  tokenShown = false;
   document.getElementById('tokenText').textContent = m || '—';
+  setShowBtn(false);
 }
 function setTokenPlain(t){
   tokenPlain = t || '';
+  tokenShown = !!tokenPlain;
   document.getElementById('tokenText').textContent = tokenPlain || '—';
+  setShowBtn(tokenShown);
 }
 function ensureTokenPlain(){
   if (tokenPlain) return Promise.resolve(tokenPlain);
@@ -627,6 +723,11 @@ function ensureTokenPlain(){
     .then(function(o){ setTokenPlain(o.token); return tokenPlain; });
 }
 document.getElementById('showBtn').onclick = function(){
+  if (tokenShown) {
+    setTokenMasked(tokenMasked);
+    toast('已隐藏');
+    return;
+  }
   ensureTokenPlain().then(function(){ toast('已显示'); }, function(){ toast('需要管理员权限'); });
 };
 function loadState(silent){
@@ -643,8 +744,9 @@ function loadState(silent){
     document.getElementById('ovOnline').textContent = online;
     var gpu = s.gpu_status || '—';
     var gpuEl = document.getElementById('ovGpu');
+    if (s.collector_sleeping && gpu === '检测中') gpu = '—';
     gpuEl.textContent = gpu;
-    gpuEl.className = 's' + (gpu === '正常' || gpu === '部分可用' ? '' : ' bad');
+    gpuEl.className = 's' + ((gpu === '正常' || gpu === '部分可用' || gpu === '—') ? '' : ' bad');
     setServiceState(true, s);
     loadOverviewClients();
     if (!tokenPlain) setTokenMasked(s.token_masked);
@@ -668,24 +770,26 @@ function loadState(silent){
     document.getElementById('speedInp').value = (effIface && speeds[effIface]) ? speeds[effIface] : '';
   }).catch(function(){ setServiceState(false); if (!silent) toast('加载状态失败'); });
 }
-// 服务状态以采集器真实运行情况为准：启动且有新鲜采样才算正常
+// 服务状态以采集器真实运行情况为准：运行且有新鲜采样，或无连接处于空闲休眠，都算正常
 function setServiceState(apiOk, s){
   var running = !!(apiOk && s && s.collector_running);
+  var sleeping = !!(apiOk && s && s.collector_sleeping);
   var age = (s && typeof s.last_sample_sec === 'number') ? s.last_sample_sec : -1;
   var fresh = running && age >= 0 && age <= 5;
-  var ok = running && fresh;
+  var ok = sleeping || (running && fresh);
   document.getElementById('ovHero').classList.toggle('err', !ok);
-  document.getElementById('ovStatusTitle').textContent = ok ? '服务运行中' : '服务运行异常';
-  document.getElementById('ovStatusSub').textContent = ok ? '采集服务正常，系统状态良好'
-    : (!apiOk ? '无法连接采集服务，请稍后刷新'
-      : (!running ? '采集循环未启动，请查看运行日志'
-        : '采集数据未更新，请查看运行日志'));
+  document.getElementById('ovStatusTitle').textContent = sleeping ? '空闲休眠中' : (ok ? '服务运行中' : '服务运行异常');
+  document.getElementById('ovStatusSub').textContent = sleeping ? '当前无连接，已暂停采集以节省资源，有连接后自动恢复'
+    : (ok ? '采集服务正常，系统状态良好'
+      : (!apiOk ? '无法连接采集服务，请稍后刷新'
+        : (!running ? '采集循环未启动，请查看运行日志'
+          : '采集数据未更新，请查看运行日志')));
   var svc = document.getElementById('ovSvc');
-  svc.textContent = running ? '已启动' : '未启动';
-  svc.className = 'v ' + (running ? 'ok' : 'bad');
+  svc.textContent = sleeping ? '休眠中' : (running ? '已启动' : '未启动');
+  svc.className = 'v ' + ((sleeping || running) ? 'ok' : 'bad');
   var sync = document.getElementById('ovSync');
-  sync.textContent = fresh ? '正常' : (age < 0 ? '等待首采' : '数据延迟');
-  sync.className = 'v ' + (fresh ? 'ok' : 'bad');
+  sync.textContent = sleeping ? '已暂停' : (fresh ? '正常' : (age < 0 ? '等待首采' : '数据延迟'));
+  sync.className = 'v ' + ((sleeping || fresh) ? 'ok' : 'bad');
 }
 // 连接概览：显示在线电脑的设备名（取第一条，多台时附数量）
 function loadOverviewClients(){
@@ -735,6 +839,16 @@ document.getElementById('copyBtn').onclick = function(){
     try { document.execCommand('copy'); toast('已复制'); } catch(e){ toast('请手动复制'); }
   }).catch(function(){ toast('需要管理员权限'); });
 };
+function copyText(text){
+  if (navigator.clipboard) {
+    return navigator.clipboard.writeText(text).then(function(){ toast('已复制'); }, function(){ toast('复制失败，请手动选择'); });
+  }
+  var ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); toast('已复制'); } catch(e){ toast('复制失败，请手动选择'); }
+  document.body.removeChild(ta);
+}
 document.getElementById('refreshBtn').onclick = function(){
   loadState();
   loadUsage();
@@ -752,7 +866,7 @@ document.getElementById('copyHost').onclick = function(){
 };
 document.getElementById('saveIface').onclick = function(){
   var name = document.getElementById('ifaceSel').value;
-  fetch(api('/api/iface'), {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name:name})})
+  fetch(api('/api/iface'), {method:'POST', headers:{'Content-Type':'application/json','X-Capsule-Csrf':'1'}, body: JSON.stringify({name:name})})
     .then(function(r){ if(!r.ok) throw 0; return r.json(); })
     .then(function(){ toast('已保存'); loadState(); })
     .catch(function(){ toast('保存失败（需要管理员权限）'); });
@@ -762,14 +876,14 @@ document.getElementById('saveSpeed').onclick = function(){
   var v = document.getElementById('speedInp').value;
   var mbps = (v === '') ? 0 : parseInt(v, 10);
   if (isNaN(mbps) || mbps < 0) { toast('请输入有效速率（0＝自动识别）'); return; }
-  fetch(api('/api/netspeed'), {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name:effIface, mbps:mbps})})
+  fetch(api('/api/netspeed'), {method:'POST', headers:{'Content-Type':'application/json','X-Capsule-Csrf':'1'}, body: JSON.stringify({name:effIface, mbps:mbps})})
     .then(function(r){ if(!r.ok) throw 0; return r.json(); })
     .then(function(){ toast('已保存'); loadState(); })
     .catch(function(){ toast('保存失败（需要管理员权限）'); });
 };
 document.getElementById('resetBtn').onclick = function(){
   if (!confirm('确定重置配对令牌？所有客户端需用新令牌重新配对。')) return;
-  fetch(api('/api/token/reset'), {method:'POST'})
+  fetch(api('/api/token/reset'), {method:'POST', headers:{'Content-Type':'application/json','X-Capsule-Csrf':'1'}, body:'{}'})
     .then(function(r){ if(!r.ok) throw 0; return r.json(); })
     .then(function(s){ setTokenPlain(s.token); toast('已重置，请更新客户端'); })
     .catch(function(){ toast('重置失败（需要管理员权限）'); });
@@ -829,6 +943,15 @@ function showSec(id){
   curSec = id;
   secEls.forEach(function(s){ s.classList.toggle('active', s.id === id); });
   menuLinks.forEach(function(a){ a.classList.toggle('active', a.getAttribute('href') === '#' + id); });
+  // 手机版顶部菜单可横向滚动：切换分区后把当前菜单项滚进可视区
+  var menu = document.getElementById('menu');
+  var actLink = menu && menu.querySelector('a.active');
+  if (menu && actLink && window.matchMedia('(max-width:900px)').matches) {
+    var mr = menu.getBoundingClientRect();
+    var ar = actLink.getBoundingClientRect();
+    if (ar.left < mr.left) menu.scrollLeft -= (mr.left - ar.left + 8);
+    else if (ar.right > mr.right) menu.scrollLeft += (ar.right - mr.right + 8);
+  }
   var main = document.querySelector('.main');
   if (main) main.scrollTop = 0;
   if (location.hash !== '#' + id) history.replaceState(null, '', '#' + id);
@@ -841,6 +964,42 @@ menuLinks.forEach(function(a){
   });
 });
 window.addEventListener('hashchange', function(){ showSec(location.hash.slice(1)); });
+// 手机版：左右滑动切换分区（左滑下一页、右滑上一页），与顶部菜单 / 地址栏 hash 同步
+(function(){
+  if (window.__bridgeMode) return;
+  var mq = window.matchMedia('(max-width:900px)');
+  var ids = menuLinks.map(function(a){ return a.getAttribute('href').slice(1); });
+  var sx = 0, sy = 0, tracking = false;
+  function go(delta){
+    var cur = ids.indexOf(curSec);
+    if (cur < 0) cur = 0;
+    var next = cur + delta;
+    if (next < 0 || next >= ids.length) return;
+    showSec(ids[next]);
+  }
+  document.addEventListener('touchstart', function(e){
+    if (!mq.matches || e.touches.length !== 1) { tracking = false; return; }
+    var t = e.target;
+    // 菜单条本身、可点击控件、代码块、表格内不触发滑动切换，避免与点击/滚动冲突
+    if (t && t.closest && t.closest('#menu, a, button, input, textarea, select, pre, code, .tbl')) {
+      tracking = false;
+      return;
+    }
+    sx = e.touches[0].clientX;
+    sy = e.touches[0].clientY;
+    tracking = true;
+  }, {passive: true});
+  document.addEventListener('touchend', function(e){
+    if (!tracking) return;
+    tracking = false;
+    if (!mq.matches || !e.changedTouches || !e.changedTouches.length) return;
+    var dx = e.changedTouches[0].clientX - sx;
+    var dy = e.changedTouches[0].clientY - sy;
+    // 横向位移足够大且明显大于纵向位移，才判定为翻页手势
+    if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+    go(dx < 0 ? 1 : -1);
+  }, {passive: true});
+})();
 
 // 连接管理：在线电脑端列表与断开/禁用操作
 function esc(s){
@@ -898,7 +1057,7 @@ function loadClients(){
   });
 }
 function clientPost(path, body){
-  return fetch(api(path), {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})
+  return fetch(api(path), {method:'POST', headers:{'Content-Type':'application/json','X-Capsule-Csrf':'1'}, body: JSON.stringify(body)})
     .then(function(r){ if (!r.ok) throw 0; return r.json(); });
 }
 document.getElementById('clientRefresh').onclick = function(){ loadClients(); };
@@ -923,12 +1082,373 @@ document.addEventListener('click', function(e){
   }
 });
 
-showSec(location.hash.slice(1) || 'overview');
-loadState();
-loadUsage();
-setInterval(function(){ loadState(true); }, 5000);
-setInterval(loadUsage, 5000);
-setInterval(function(){ if (curSec === 'clients') loadClients(); }, 5000);
+// 外网连接开关：局域网直连不受影响；关闭时禁止外网/网关入口访问。
+(function(){
+  var sw = document.getElementById('allowExternal');
+  var msg = document.getElementById('externalMsg');
+  var badge = document.getElementById('externalBadge');
+  if (!sw) return;
+  function setNote(kind, text){
+    if (!msg) return;
+    msg.className = 'ext-status' + (kind ? ' ' + kind : '');
+    msg.textContent = text;
+  }
+  function setState(on){
+    sw.checked = !!on;
+    if (badge) {
+      badge.className = 'ext-badge' + (on ? '' : ' off');
+      badge.textContent = on ? '已开启' : '已关闭';
+    }
+    setNote(on ? '' : 'off', on ? '当前允许公网连接' : '当前未开启公网连接，仅局域网可访问');
+  }
+  setNote('pending', '正在读取公网连接设置…');
+  fetch(api('/api/external'), {cache:'no-store'}).then(function(r){ return r.ok ? r.json() : null; }).then(function(o){
+    if (o) setState(o.allow_external);
+    else setNote('err', '无法读取公网连接设置（需要管理员权限）');
+  }).catch(function(){ setNote('err', '无法读取公网连接设置（需要管理员权限）'); });
+  sw.onchange = function(){
+    var want = sw.checked;
+    sw.disabled = true;
+    setNote('pending', '正在保存…');
+    fetch(api('/api/external'), {method:'POST', headers:{'Content-Type':'application/json','X-Capsule-Csrf':'1'}, cache:'no-store', body: JSON.stringify({allow_external: want})})
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(o){
+        sw.disabled = false;
+        if (!o || !o.ok) { setState(!want); toast('保存失败（需要管理员权限）'); return; }
+        setState(o.allow_external);
+        toast(o.allow_external ? '已允许公网连接' : '已禁止公网连接');
+      }).catch(function(){
+        sw.disabled = false;
+        setState(!want);
+        toast('保存失败，请重试');
+      });
+  };
+})();
+// 外网浏览器确权桥接：电脑客户端打开飞牛官方登录页后回跳到本页 #hc=<端口>.<密钥>，
+// 本页用浏览器自己的飞牛登录态与 NAS 同源连接，把数据帧和 HTTP 请求经本机桥转发给电脑客户端。
+(function(){
+  var m = /^#hc=(\d+)\.([0-9a-f]{32})$/.exec(location.hash || '');
+  if (!m) return;
+  window.__bridgeMode = true;
+  var base = 'http://127.0.0.1:' + m[1] + '/bridge';
+  var kq = '?k=' + m[2];
+  // 先清掉 hash，避免后续分区路由把 #hc= 写回地址栏
+  try { history.replaceState(null, '', location.pathname + location.search); } catch(e){}
+  // 确权模式只展示极简卡片，不展示管理后台内容
+  document.body.className = 'bridge-mode';
+  var bm = document.getElementById('bridgeMode');
+  var bmTxt = document.getElementById('bmText');
+  var bmHint = document.getElementById('bmHint');
+  bm.className = 'bm';
+  var stopped = false, ws = null, fails = 0, pollFails = 0;
+  function show(text, kind){
+    bm.className = 'bm' + (kind ? ' ' + kind : '');
+    bmTxt.textContent = text;
+    if (kind === 'ok') bmHint.textContent = '可以关闭本页面了，电脑端会保持连接。';
+    else if (kind === 'err') bmHint.textContent = '请回到电脑客户端重新点「测试连接」发起确权。';
+    else bmHint.textContent = '请保持本页面打开，确权完成后电脑端会自动接管连接。';
+  }
+  function hide(){ bm.className = 'bm hide'; }
+  function post(path, obj){
+    return fetch(base + path + kq, {method:'POST', headers:{'Content-Type':'text/plain;charset=UTF-8'}, body: JSON.stringify(obj), cache:'no-store'});
+  }
+  function postState(state, msg){
+    return post('/state', {state:state, msg:msg || ''}).catch(function(){});
+  }
+  function pushRaw(text){
+    return fetch(base + '/push' + kq, {method:'POST', headers:{'Content-Type':'text/plain;charset=UTF-8'}, body: text, cache:'no-store'}).catch(function(){});
+  }
+  function stopBridge(text, kind){
+    if (stopped) return;
+    stopped = true;
+    if (credRetry) { clearTimeout(credRetry); credRetry = null; }
+    if (ws) { try { ws.onclose = null; ws.close(); } catch(e){} ws = null; }
+    if (text) { show(text, kind); } else { hide(); }
+    postState('closed', '');
+  }
+  function connectWs(){
+    if (stopped) return;
+    ensureTokenPlain().then(function(tok){
+      if (stopped) return;
+      // 先用令牌换 60 秒一次性票据，WebSocket URL 里只出现短时票据而非长期配对令牌
+      fetch(api('/ws-ticket'), {method:'POST', headers:{'X-Capsule-Token':tok}, cache:'no-store', body:''})
+        .then(function(r){ return r.ok ? r.json() : null; })
+        .then(function(o){
+          if (stopped) return;
+          if (!o || !o.ticket) { postState('error', '无法获取连接票据'); show('无法获取连接票据', 'err'); return; }
+          var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+          var url = proto + location.host + api('/ws') + '?ticket=' + encodeURIComponent(o.ticket);
+          try { ws = new WebSocket(url); } catch(e){ postState('error', '浏览器无法建立连接'); return; }
+          ws.onopen = function(){
+            fails = 0;
+            show('外网连接已确权：正在把会话交给电脑端…');
+            postState('open', '');
+            sendCred();
+          };
+          ws.onmessage = function(ev){ pushRaw(String(ev.data)); };
+          ws.onclose = function(){
+            if (stopped) return;
+            ws = null;
+            postState('closed', '');
+            fails++;
+            fetch(api('/health'), {cache:'no-store', headers:{'X-Capsule-Token':tok}}).then(function(r){
+              if (r.status !== 403) return false;
+              return r.text().then(function(t){ return t.indexOf('external connection disabled') >= 0; }, function(){ return false; });
+            }, function(){ return false; }).catch(function(){ return false; }).then(function(disabled){
+              if (stopped) return;
+              if (disabled) { stopBridge('NAS 已关闭外网连接，请在 NAS 管理页开启「允许外网连接」后重试', 'err'); return; }
+              if (fails >= 3) { stopBridge('浏览器端连接已断开，请点电脑客户端「测试连接」重新确权', 'err'); return; }
+              show('浏览器端连接中断，正在重连…', 'err');
+              setTimeout(connectWs, 1500 * fails);
+            });
+          };
+        })
+        .catch(function(){ postState('error', '无法获取连接票据'); show('无法获取连接票据', 'err'); });
+    }, function(){
+      postState('error', '当前飞牛账号不是 NAS 管理员，无法读取配对令牌');
+      stopBridge('当前飞牛账号没有管理员权限，无法读取配对令牌', 'err');
+    });
+  }
+  // 把浏览器里的飞牛会话交给电脑端，让页面关闭后电脑端仍能直连网关。
+  function validSecret(s){
+    return typeof s === 'string' && s.length >= 8 && s.length <= 8192 && !/\s/.test(s);
+  }
+  function fetchTimeout(url, ms){
+    var ctrl = null;
+    var init = {method: 'GET', cache: 'no-store'};
+    try {
+      if (window.AbortController) { ctrl = new AbortController(); init.signal = ctrl.signal; }
+    } catch(e){}
+    return new Promise(function(resolve){
+      var done = false;
+      var timer = setTimeout(function(){
+        if (done) return;
+        done = true;
+        try { if (ctrl) ctrl.abort(); } catch(e){}
+        resolve({timeout: true});
+      }, ms);
+      fetch(url, init).then(function(r){
+        if (done) return;
+        return r.text().then(function(t){
+          if (done) return;
+          done = true; clearTimeout(timer);
+          resolve({status: r.status, ok: r.ok, text: t});
+        });
+      }, function(){
+        if (done) return;
+        done = true; clearTimeout(timer);
+        resolve({error: true});
+      });
+    });
+  }
+  function tokenFrom(o){
+    if (!o) return '';
+    if (typeof o === 'string') return validSecret(o) ? o : '';
+    var paths = [o.token, o.longToken, o.csrfToken, o.csrf_token,
+      o.data && o.data.token, o.data && o.data.longToken,
+      o.data && o.data.csrfToken, o.data && o.data.csrf_token,
+      o.data && o.data.data && o.data.data.token,
+      o.data && o.data.data && o.data.data.longToken];
+    for (var i = 0; i < paths.length; i++) {
+      if (validSecret(paths[i])) return paths[i];
+    }
+    return '';
+  }
+  function collectCred(){
+    var out = {fnos: '', cookie: '', sources: [], meta: []};
+    function addCookie(part){
+      if (!part) return;
+      var kv = String(part).trim();
+      if (!/^(fnos-(long-)?token|ost|osrt)=.{4,}/.test(kv)) return;
+      if (out.cookie.indexOf(kv) >= 0) return;
+      out.cookie = out.cookie ? (out.cookie + '; ' + kv) : kv;
+      out.sources.push('cookie');
+    }
+    // legacy 模式：fnos-token 是非 HttpOnly Cookie，可直接在页面内读取。
+    try {
+      var dnames = [];
+      document.cookie.split(';').forEach(function(x){
+        x = x.trim();
+        if (!x) return;
+        var eq = x.indexOf('=');
+        if (eq > 0 && dnames.length < 8) dnames.push(x.slice(0, eq).replace(/[^A-Za-z0-9_-]/g, ''));
+        if (/^fnos-(long-)?token=/.test(x)) addCookie(x);
+      });
+      out.meta.push('dc=' + (dnames.join('_') || 'none'));
+      var m = /(?:^|;\s*)fnos-token=([^;]+)/.exec(document.cookie);
+      if (m) {
+        var t = m[1];
+        try { t = decodeURIComponent(t); } catch(e){}
+        if (validSecret(t)) { out.fnos = t; out.sources.push('docCookie'); }
+      }
+    } catch(e){}
+    // ticket-cookie 模式下会话 Cookie 是 HttpOnly；同源页面仍可读取官方前端存的令牌。
+    var lsKeys = [];
+    ['fnos-token', 'fnos-long-token'].forEach(function(k){
+      try {
+        var v = localStorage.getItem(k);
+        if (v) lsKeys.push(k + '=' + v.length);
+        if (!validSecret(v)) return;
+        if (k === 'fnos-token') {
+          if (!out.fnos) { out.fnos = v; out.sources.push('localStorage'); }
+        } else {
+          addCookie(k + '=' + v);
+        }
+      } catch(e){}
+    });
+    out.meta.push('ls=' + (lsKeys.join('_') || 'none'));
+    // 网关转发过来的白名单 Cookie（legacy 或 ost/osrt）与 NAS 端续票 Cookie。
+    var remoteP = fetchTimeout(api('/api/remote'), 3000).then(function(r){
+      if (!r || !r.ok) return r || {};
+      var o = null;
+      try { o = JSON.parse(r.text); } catch(e){ return r; }
+      if (o && typeof o.cookie === 'string') {
+        o.cookie.split(';').forEach(addCookie);
+      }
+      return r;
+    });
+    return Promise.all([remoteP]).then(function(res){
+      var tokenP = Promise.resolve({skipped: true});
+      // 已有可用 Cookie 时不再等待 /app/token；无 Cookie 时用有限时间尝试取令牌。
+      if (!out.fnos && !out.cookie) {
+        tokenP = fetchTimeout('/app/token', 2500).then(function(r){
+          if (!r || !r.ok) return r || {};
+          var cand = '';
+          var tk = '';
+          try {
+            var jo = JSON.parse(r.text);
+            cand = tokenFrom(jo);
+            if (jo && typeof jo === 'object') {
+              var ks = Object.keys(jo).slice(0, 8).map(function(k){
+                var v = jo[k];
+                return k.replace(/[^A-Za-z0-9_]/g, '') + ':' + (typeof v === 'object' && v ? 'obj' : String(v).length);
+              });
+              tk = ks.join('_');
+            }
+          } catch(e){
+            var t = String(r.text || '').trim();
+            if (t && t.length < 2048 && !/\s/.test(t)) cand = t;
+            tk = 'raw:' + String(r.text || '').length;
+          }
+          out.meta.push('tk=' + (tk || 'empty'));
+          if (validSecret(cand) && !out.fnos) {
+            out.fnos = cand;
+            out.sources.push('appToken');
+          }
+          return r;
+        });
+      }
+      return tokenP.then(function(tr){
+        out.diag = 'src=' + (out.sources.join(',') || 'none') +
+          ',remote=' + (res[0] && res[0].status ? res[0].status : (res[0] && res[0].timeout ? 'timeout' : 'err')) +
+          ',token=' + (tr.skipped ? 'skip' : tr.timeout ? 'timeout' : (tr.status || 'err')) +
+          ';' + out.meta.join(';');
+        return out;
+      });
+    });
+  }
+  var credRetry = null, credBusy = false, credDone = false, lastDiag = '';
+  function postDiag(diag){
+    if (!diag || diag === lastDiag) return;
+    lastDiag = diag;
+    fetch(base + '/state' + kq, {method:'POST', headers:{'Content-Type':'text/plain;charset=UTF-8'},
+      body: JSON.stringify({state:'diag', diag: diag}), cache:'no-store'}).catch(function(){});
+  }
+  function scheduleCred(delay){
+    if (stopped || credRetry || credBusy || credDone) return;
+    credRetry = setTimeout(function(){ credRetry = null; sendCred(); }, delay);
+  }
+  function sendCred(){
+    if (stopped || credBusy || credDone) return;
+    credBusy = true;
+    collectCred().then(function(c){
+      if (stopped) { credBusy = false; return; }
+      postDiag(c.diag);
+      if (!c.fnos && !c.cookie) {
+        credBusy = false;
+        // 浏览器当前无法提供可复用会话：保持页面打开以维持桥接，同时定时重试
+        show('外网连接已确权：尚未取得可复用会话，请保持此页面打开');
+        scheduleCred(2000);
+        return;
+      }
+      return post('/cred', {fnos: c.fnos, cookie: c.cookie, diag: c.diag}).then(function(r){
+        credBusy = false;
+        if (stopped) return;
+        if (r && r.ok) {
+          credDone = true;
+          show('外网连接已确权：电脑端已获得会话，可关闭此页面', 'ok');
+          return;
+        }
+        if (r && r.status === 403) {
+          // 电脑端已取走会话（或确权窗口已过期），继续重试没有意义。
+          credDone = true;
+          show('外网连接已确权：电脑端已获得会话，可关闭此页面', 'ok');
+          return;
+        }
+        scheduleCred(2000);
+      });
+    }).catch(function(){
+      credBusy = false;
+      scheduleCred(2000);
+    });
+  }
+  function runHttp(c){
+    var init = {method: c.method || 'POST', headers: {}, cache: 'no-store'};
+    if (c.ct) init.headers['Content-Type'] = c.ct;
+    if (c.token) init.headers['X-Capsule-Token'] = c.token;
+    if (c.body != null) init.body = c.body;
+    return fetch(c.path, init).then(function(r){
+      return r.text().then(function(t){ return {id: c.id, status: r.status, text: t}; });
+    }, function(){
+      return {id: c.id, status: 0, text: '浏览器端请求失败'};
+    }).then(function(res){ return post('/result', res).catch(function(){}); });
+  }
+  function poll(){
+    if (stopped) return;
+    fetch(base + '/poll' + kq + '&wait=20', {cache:'no-store'}).then(function(r){
+      if (r.status === 410) { var e = new Error('gone'); e.gone = true; throw e; }
+      if (!r.ok) throw new Error('bad');
+      return r.json();
+    }).then(function(o){
+      pollFails = 0;
+      var cmds = (o && o.cmds) || [];
+      var chain = Promise.resolve();
+      cmds.forEach(function(c){
+        if (c.t === 'ws') {
+          chain = chain.then(function(){ if (ws && ws.readyState === 1) { try { ws.send(c.text); } catch(e){} } });
+        } else if (c.t === 'http') {
+          chain = chain.then(function(){ return runHttp(c); });
+        }
+      });
+      return chain.then(function(){ setTimeout(poll, 0); });
+    }).catch(function(e){
+      if (e && e.gone) { stopBridge('电脑端已结束本次外网连接', 'ok'); return; }
+      pollFails++;
+      if (pollFails >= 3) { stopBridge('', ''); return; }
+      setTimeout(poll, 1000 * pollFails);
+    });
+  }
+  document.getElementById('bmStop').onclick = function(){
+    stopBridge('已结束本次外网连接，可关闭此页面', 'ok');
+  };
+  window.addEventListener('beforeunload', function(){
+    if (!stopped && navigator.sendBeacon) {
+      try { navigator.sendBeacon(base + '/state' + kq, JSON.stringify({state:'closed', msg:''})); } catch(e){}
+    }
+  });
+  show('正在通过浏览器确认飞牛登录状态…');
+  connectWs();
+  poll();
+})();
+
+if (!window.__bridgeMode) {
+  showSec(location.hash.slice(1) || 'overview');
+  loadState();
+  loadUsage();
+  setInterval(function(){ loadState(true); }, 5000);
+  setInterval(loadUsage, 5000);
+  setInterval(function(){ if (curSec === 'clients') loadClients(); }, 5000);
+}
 </script>
 </body>
 </html>

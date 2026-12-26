@@ -4,7 +4,8 @@
 # 注意：磁盘 SMART 温度需要 CAP_SYS_RAWIO（root），与本应用"非 root 上架"要求冲突，
 # 因此本应用不采集磁盘温度（客户端显示 --°C）；CPU 温度经 hwmon 非 root 可读，正常采集。
 # 这里确保二进制具备可执行位，并确保 ${TRIM_PKGVAR}/port 里有有效端口。
-# 端口优先级：已有 ${TRIM_PKGVAR}/port（install_init 已先行落盘）> 向导字段 > 平台 TRIM_SERVICE_PORT > 8765。
+# 端口优先级：已有 ${TRIM_PKGVAR}/port（install_init 已先行落盘）> 向导字段 > 平台 TRIM_SERVICE_PORT > 18765。
+# 安装时检测端口占用：被其他进程占用时自动改用下一个空闲端口并写回 port 文件。
 
 BIN="${TRIM_APPDEST}/hetao-nas"
 chmod 0755 "${BIN}" 2>/dev/null || true
@@ -61,11 +62,48 @@ EOF
     printf '%s' "${TRIM_SERVICE_PORT:-}"
 }
 
+DEFAULT_PORT=18765
+
 valid_port() {
     case "$1" in
     '' | *[!0-9]*) return 1 ;;
     esac
     [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
+}
+
+# 端口是否已被监听：解析 /proc/net/tcp(6) 中状态为 0A（LISTEN）的本地端口。
+port_in_use() {
+    local port="$1" hex f
+    case "$port" in '' | *[!0-9]*) return 1 ;; esac
+    hex="$(printf '%04X' "$port")"
+    for f in /proc/net/tcp /proc/net/tcp6; do
+        [ -r "$f" ] || continue
+        awk -v want="$hex" 'NR > 1 { n = split($2, a, ":"); if (toupper(a[n]) == want && $4 == "0A") { found = 1; exit } } END { exit !found }' "$f" && return 0
+    done
+    return 1
+}
+
+# 从 $1 起向后找第一个空闲端口（最多尝试 100 个）。
+pick_free_port() {
+    local p="$1" i=0
+    while [ "$i" -lt 100 ]; do
+        if valid_port "$p" && ! port_in_use "$p"; then
+            printf '%s' "$p"
+            return 0
+        fi
+        p=$((p + 1))
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# 本应用服务是否仍在运行：避免把自身监听的端口误判为被其他应用占用。
+running_pid() {
+    [ -f "${TRIM_PKGVAR}/hetao-nas.pid" ] || return 1
+    local pid
+    pid="$(tr -d '[:space:]' < "${TRIM_PKGVAR}/hetao-nas.pid")"
+    case "$pid" in '' | *[!0-9]*) return 1 ;; esac
+    kill -0 "$pid" 2>/dev/null
 }
 
 fail() {
@@ -81,19 +119,27 @@ fail() {
     mkdir -p "${TRIM_PKGVAR}"
 
     # 已有合法 port 文件优先：install_init 已把用户端口落盘，callback 只兜底不覆盖。
-    if [ -f "${PORT_FILE}" ] && valid_port "$(tr -d '[:space:]' < "${PORT_FILE}")"; then
-        install_screen_udev
-        exit 0
+    PORT=""
+    if [ -f "${PORT_FILE}" ]; then
+        PORT="$(tr -d '[:space:]' < "${PORT_FILE}")"
+    fi
+    if ! valid_port "$PORT"; then
+        PORT="$(pick_port | tr -d '[:space:]')"
+    fi
+    valid_port "$PORT" || PORT="$DEFAULT_PORT"
+
+    # 检测端口占用（本应用自身在运行时跳过）：被占用则改用下一个空闲端口。
+    if ! running_pid && port_in_use "$PORT"; then
+        ALT="$(pick_free_port $((PORT + 1)) || true)"
+        if [ -n "$ALT" ]; then
+            echo "端口 ${PORT} 已被占用，自动改用 ${ALT}"
+            PORT="$ALT"
+        else
+            echo "端口 ${PORT} 已被占用，未找到可用端口，仍写入 ${PORT}"
+        fi
     fi
 
-    PORT="$(pick_port | tr -d '[:space:]')"
-    if valid_port "$PORT"; then
-        printf '%s' "$PORT" > "${PORT_FILE}"
-        install_screen_udev
-        exit 0
-    fi
-
-    printf '%s' 8765 > "${PORT_FILE}"
+    printf '%s' "$PORT" > "${PORT_FILE}"
     install_screen_udev
     exit 0
 }

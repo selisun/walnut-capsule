@@ -71,8 +71,8 @@ pub(crate) fn draw_rings(
     let dim = color(d.0, d.1, d.2, d.3);
     let tint = |c: (u8, u8, u8, u8)| if dark_taskbar { ring_text_color(c) } else { c };
 
-    if !frame.has_data {
-        // 无数据时只画一个居中的状态环（灰轨道）+ 状态文字。
+    if !frame.has_data || !frame.conn.is_online() {
+        // 无数据或已不在线时只画一个居中的状态环（灰轨道）+ 状态文字，避免旧数值被当成实时值。
         // 深色任务栏没有 apply_dark 兜底，这里必须直接取浅色文案。
         let (text, c) = status_text(frame.conn, frame.dark && !dark_taskbar);
         let cx = RINGS_W as f32 / 2.0;
@@ -206,9 +206,9 @@ pub(crate) fn draw_rings_v(
     let dim = color(d.0, d.1, d.2, d.3);
     let cx = ox + RING_V_CX;
 
-    if !frame.has_data {
-        // 无数据：中环画灰轨道，环内放短状态文案（竖条窄，长句放不下）
-        let (text, c) = status_text_short(frame.conn, frame.dark);
+    if !frame.has_data || !frame.conn.is_online() {
+        // 无数据或已不在线：中环画灰轨道，环内放短状态文案（竖条窄，长句放不下）
+        let (text, c) = status_text(frame.conn, frame.dark);
         let cy = oy + RING_V_CY[1];
         draw_ring(px, cx, cy, RING_V_R, RING_V_STROKE, None, TRACK);
         let tw = font.measure_bold(RING_V_NET_FS, &text);
